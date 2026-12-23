@@ -1,0 +1,113 @@
+From 635f10531814185acf625d59de179f45fa4491a1 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Tue, 22 Dec 2026 22:03:33 -0800
+Subject: [PATCH] x86: Pass the extended CPUID limit to cache discovery
+
+Return the maximum extended leaf from get_extended_indices and reuse
+it during AMD cache initialization.  Keep the value local to startup.
+This change follows the AMD cache descriptor patch.
+---
+ sysdeps/x86/cpu-features.c | 14 ++++++++------
+ sysdeps/x86/dl-cacheinfo.h |  5 ++---
+ 2 files changed, 10 insertions(+), 9 deletions(-)
+
+diff --git a/sysdeps/x86/cpu-features.c b/sysdeps/x86/cpu-features.c
+index 5dd7276..05b0a17 100644
+--- a/sysdeps/x86/cpu-features.c
++++ b/sysdeps/x86/cpu-features.c
+@@ -425,7 +425,7 @@ update_active (struct cpu_features *cpu_features)
+   cpu_features->isa_1 = get_isa_level (cpu_features);
+ }
+ 
+-static void
++static unsigned int
+ get_extended_indices (struct cpu_features *cpu_features)
+ {
+   unsigned int eax, ebx, ecx, edx;
+@@ -448,6 +448,7 @@ get_extended_indices (struct cpu_features *cpu_features)
+ 	     cpu_features->features[CPUID_INDEX_80000008].cpuid.ebx,
+ 	     cpu_features->features[CPUID_INDEX_80000008].cpuid.ecx,
+ 	     cpu_features->features[CPUID_INDEX_80000008].cpuid.edx);
++  return eax;
+ }
+ 
+ static void
+@@ -753,6 +754,7 @@ init_cpu_features (struct cpu_features *cpu_features)
+   unsigned int ebx, ecx, edx;
+   unsigned int family = 0;
+   unsigned int model = 0;
++  unsigned int max_extended = 0;
+   unsigned int stepping = 0;
+   enum cpu_features_kind kind;
+ 
+@@ -783,7 +785,7 @@ init_cpu_features (struct cpu_features *cpu_features)
+       get_common_indices (cpu_features, &family, &model, &extended_model,
+ 			  &stepping);
+ 
+-      get_extended_indices (cpu_features);
++      max_extended = get_extended_indices (cpu_features);
+ 
+       update_active (cpu_features);
+ 
+@@ -1045,7 +1047,7 @@ disable_tsx:
+       get_common_indices (cpu_features, &family, &model, &extended_model,
+ 			  &stepping);
+ 
+-      get_extended_indices (cpu_features);
++      max_extended = get_extended_indices (cpu_features);
+ 
+       update_active (cpu_features);
+ 
+@@ -1095,7 +1097,7 @@ disable_tsx:
+       get_common_indices (cpu_features, &family, &model, &extended_model,
+ 			  &stepping);
+ 
+-      get_extended_indices (cpu_features);
++      max_extended = get_extended_indices (cpu_features);
+ 
+       update_active (cpu_features);
+ 
+@@ -1168,7 +1170,7 @@ disable_tsx:
+       get_common_indices (cpu_features, &family, &model, &extended_model,
+ 			  &stepping);
+ 
+-      get_extended_indices (cpu_features);
++      max_extended = get_extended_indices (cpu_features);
+ 
+       update_active (cpu_features);
+ 
+@@ -1218,7 +1220,7 @@ no_cpuid:
+   cpu_features->basic.model = model;
+   cpu_features->basic.stepping = stepping;
+ 
+-  dl_init_cacheinfo (cpu_features);
++  dl_init_cacheinfo (cpu_features, max_extended);
+ 
+   TUNABLE_GET (hwcaps, tunable_val_t *, TUNABLE_CALLBACK (set_hwcaps));
+ 
+diff --git a/sysdeps/x86/dl-cacheinfo.h b/sysdeps/x86/dl-cacheinfo.h
+index 45ae322..49143bb 100644
+--- a/sysdeps/x86/dl-cacheinfo.h
++++ b/sysdeps/x86/dl-cacheinfo.h
+@@ -1022,7 +1022,7 @@ get_common_cache_info (long int *shared_ptr, long int * shared_per_thread_ptr, u
+ }
+ 
+ static void
+-dl_init_cacheinfo (struct cpu_features *cpu_features)
++dl_init_cacheinfo (struct cpu_features *cpu_features, unsigned int max_extended)
+ {
+   /* Find out what brand of processor.  */
+   long int data = -1;
+@@ -1104,8 +1104,7 @@ dl_init_cacheinfo (struct cpu_features *cpu_features)
+          Read each subleaf once, especially since CPUID can be expensive
+          under virtualization.  Keep the legacy fallback per subleaf.  */
+       struct amd_cache_info info;
+-      unsigned int ebx, ecx, edx;
+-      __cpuid (0x80000000, info.max_cpuid, ebx, ecx, edx);
++      info.max_cpuid = max_extended;
+       if (info.max_cpuid >= 0x8000001D)
+         for (unsigned int i = 0; i < 4; ++i)
+           {
+-- 
+2.56.1
+
