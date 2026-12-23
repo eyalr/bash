@@ -1,0 +1,1259 @@
+From 10455ce6b349548f4a463fc8e59f496cc8127762 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Tue, 22 Dec 2026 21:22:19 -0800
+Subject: [PATCH] support: trace pre-main loader residency and benchmark glibc
+ layout controls
+
+---
+ support/startup/faults/README.md              |  83 +++
+ support/startup/faults/clean.c                |  20 +
+ support/startup/faults/edit.py                |  27 +
+ support/startup/faults/fleet.py               |  23 +
+ support/startup/faults/lab/modes.py           |  70 +++
+ support/startup/faults/lab/relink.py          |  16 +
+ support/startup/faults/lab/report.py          |  18 +
+ .../startup/faults/lab/trace/diverse/ld.so.ld | 180 ++++++
+ .../faults/lab/trace/diverse/libc.so.6.ld     | 517 ++++++++++++++++++
+ support/startup/faults/phase.py               |  19 +
+ support/startup/faults/replay.c               |  44 ++
+ support/startup/faults/report.py              |  13 +
+ support/startup/faults/sample.py              |  27 +
+ support/startup/faults/start                  |  13 +
+ support/startup/faults/summarize.py           |  10 +
+ support/startup/faults/tweak.py               |  39 ++
+ 16 files changed, 1119 insertions(+)
+ create mode 100644 support/startup/faults/README.md
+ create mode 100644 support/startup/faults/clean.c
+ create mode 100644 support/startup/faults/edit.py
+ create mode 100644 support/startup/faults/fleet.py
+ create mode 100644 support/startup/faults/lab/modes.py
+ create mode 100644 support/startup/faults/lab/relink.py
+ create mode 100644 support/startup/faults/lab/report.py
+ create mode 100644 support/startup/faults/lab/trace/diverse/ld.so.ld
+ create mode 100644 support/startup/faults/lab/trace/diverse/libc.so.6.ld
+ create mode 100644 support/startup/faults/phase.py
+ create mode 100644 support/startup/faults/replay.c
+ create mode 100644 support/startup/faults/report.py
+ create mode 100644 support/startup/faults/sample.py
+ create mode 100644 support/startup/faults/start
+ create mode 100644 support/startup/faults/summarize.py
+ create mode 100644 support/startup/faults/tweak.py
+
+diff --git a/support/startup/faults/README.md b/support/startup/faults/README.md
+new file mode 100644
+index 0000000..c52e182
+--- /dev/null
++++ b/support/startup/faults/README.md
+@@ -0,0 +1,83 @@
++# Measure Bash entry and Linux loader faults
++
++Research tools for x86-64 Linux with 4 KiB pages and glibc 2.41. No change
++to the installed shell, interpreter or library. Work in a private directory.
++Never install an executable pointing into a temporary directory. Never run
++these tests on setuid binaries or as root.
++
++Compile clean.c with gcc -O2 -c. Repeat a normal Bash link with the extra
++arguments /absolute/path/clean.o -Wl,--wrap=main and name the result
++system-entry. Keep an uninstrumented system-real for memory tests. Repeat
++with matching options for other arms. For instance, copy the exact host
++interpreter into a private directory on another filesystem and add
++-Wl,--dynamic-linker=/absolute/path/to/copy to both links for loader-entry
++and loader-real. Verify the original and copied interpreter with cmp.
++Keep libc and its search path fixed. Confirm the loaded paths in sample.py.
++
++    python3 sample.py system loader
++    N=801 python3 phase.py system-entry loader-entry > timing.csv
++    REF=system-entry python3 report.py timing.csv
++    python3 fleet.py system-real loader-real > fleet.csv
++    python3 summarize.py fleet.csv
++
++The probe uses raw syscalls to avoid faulting in libc timing, read and
++write wrappers. The clock starts with the process and includes exec and
++runtime startup. Only the first sample is taken before the probe writes.
++Do not use instrumented totals for absolute CPU. The phase report gives
++column medians in CSV order and the paired median entry saving with a
++round bootstrap interval. Ignore individual user/system splits on kernels
++with coarse accounting. The page sample lists file page indices present
++while blocked at main, then median minor faults, total pages, executable,
++libc, loader and other pages. Presence includes fault-around. This is
++neither an exact access order nor a per-file minor fault counter.
++
++For an independent cost check, replay.c reproduces the installed Debian
++loader text footprint from this experiment, pages 1 through 39 except
++13 and 25, in ascending order. It measures first reads after mmap with
++and without MADV_POPULATE_READ on all 40 pages. Check the offsets against
++sample.py and readelf -l first. Use only matching copies of that image.
++The kernel must support MADV_POPULATE_READ. Keep assertions enabled.
++
++    gcc -O2 -Wall replay.c -o replay-test
++    ./replay-test /lib64/ld-linux-x86-64.so.2 /absolute/path/to/copy > replay.csv
++    python3 summarize.py replay.csv
++
++Optional loader experiments require an unpacked glibc-2.41 tree, a
++native GCC toolchain, bison, gawk, Python and GNU make. Use only your
++own trusted build log. Run bash start, python3 edit.py, then
++python3 tweak.py replay small pop smallpop. Check cmp replay/ld.so
++build/elf/ld.so before interpreting results. The small variant uses -Os
++on loader objects except dl-get-cpu-features and dl-profile, which need
++the original optimization here to avoid unresolved bsearch and strcpy.
++The pop variant tests a libc header hint.
++The hint increased RSS in these trials and is
++included only for replication. Avoid changing system glibc. Use matched
++libc and ld.so builds for any further development. Mixing distro and
++recompiled loaders is a diagnostic control only. These scripts do not
++establish cold-cache performance, loader safety or general ABI support.
++
++For the matched pair comparison, use GNU ld.bfd 2.44 and run
++
++    python3 lab/relink.py base
++    cmp base/libc.so.6 build/libc.so
++    cmp base/ld.so build/elf/ld.so
++    python3 lab/relink.py diverse lab/trace/diverse
++    mkdir combo
++    ln -s ../small/ld.so combo/ld.so
++    ln -s ../diverse/libc.so.6 combo/libc.so.6
++
++The ordering files are fixed inputs from prior execution traces, not
++regenerated during these measurements. Link the test shell with
++-Wl,--dynamic-linker=/absolute/path/to/combo/ld.so and
++-Wl,--enable-new-dtags,-rpath,/absolute/path/to/combo for this arm.
++Use the analogous base directory for the unchanged control. Verify which
++libraries were mapped. A RUNPATH can change resolution and is for testing.
++Run uninstrumented shells separately, for example
++
++    TEST_LANG=C.UTF-8 ONLY=colon ROUNDS=71 BATCH=13 python3 lab/modes.py ./system-real ./combo-real > results.csv
++    python3 lab/report.py results.csv ./system-real
++
++RSS and PSS come from separate held processes, not peak measurements.
++The CPU metric is child wait4 time through exit. Use a pinned CPU and
++repeat under varying load. Test modules and the full glibc suite on each
++target before considering any system deployment.
+diff --git a/support/startup/faults/clean.c b/support/startup/faults/clean.c
+new file mode 100644
+index 0000000..e2ac6cb
+--- /dev/null
++++ b/support/startup/faults/clean.c
+@@ -0,0 +1,20 @@
++#include <stdint.h>
++#include <time.h>
++#include <sys/syscall.h>
++#include <sys/resource.h>
++static inline long raw(long nr,long fd,void *p,long count){
++ long ret;
++ __asm__ volatile("syscall":"=a"(ret):"a"(nr),"D"(fd),"S"(p),"d"(count):"memory","rcx","r11","cc");
++ return ret;
++}
++extern int __real_main(int,char**,char**);
++int __wrap_main(int n,char **v,char **e){
++ struct timespec ts;
++ struct rusage r;
++ if(raw(SYS_clock_gettime,CLOCK_PROCESS_CPUTIME_ID,&ts,0) ||
++    raw(SYS_getrusage,RUSAGE_SELF,&r,0))return 111;
++ int64_t vals[]={ts.tv_sec*1000000000LL+ts.tv_nsec,r.ru_minflt,r.ru_utime.tv_sec*1000000L+r.ru_utime.tv_usec,r.ru_stime.tv_sec*1000000L+r.ru_stime.tv_usec};
++ if(raw(SYS_write,1,vals,sizeof vals)!=sizeof vals)return 117;
++ if(n==4){char c;if(raw(SYS_read,0,&c,1)!=1)return 93;}
++ return __real_main(n,v,e);
++}
+diff --git a/support/startup/faults/edit.py b/support/startup/faults/edit.py
+new file mode 100644
+index 0000000..72a3dd6
+--- /dev/null
++++ b/support/startup/faults/edit.py
+@@ -0,0 +1,27 @@
++from pathlib import Path
++s=Path('glibc-2.41/elf/dl-load.c').read_text()
++old='    GL(dl_ns)[nsid].libc_map = l;'
++assert s.count(old)==1
++s=s.replace(old,'''    {
++      GL(dl_ns)[nsid].libc_map = l;
++#if defined __linux__ && defined __x86_64__ && defined MADV_POPULATE_READ
++      /* Experiment only. Limit the hint to a dense, read-only initial
++         libc segment, excluding dlopen and non-base namespaces.  */
++      if (nsid == LM_ID_BASE && !(mode & __RTLD_DLOPEN)
++          && l->l_contiguous && l->l_phdr != NULL)
++        for (size_t i = 0; i < l->l_phnum; ++i)
++          {
++            const ElfW(Phdr) *ph = &l->l_phdr[i];
++            if (ph->p_type != PT_LOAD)
++              continue;
++            if (ph->p_flags == PF_R && ph->p_offset == 0
++                && ph->p_vaddr == 0 && l->l_map_start == l->l_addr
++                && ph->p_filesz >= 65536 && ph->p_filesz <= 196608
++                && ph->p_filesz <= l->l_map_end - l->l_map_start)
++              INTERNAL_SYSCALL_CALL (madvise, (void *) l->l_map_start,
++                                     ph->p_filesz, MADV_POPULATE_READ);
++            break;
++          }
++#endif
++    }''')
++Path('prefetch.c').write_text(s)
+diff --git a/support/startup/faults/fleet.py b/support/startup/faults/fleet.py
+new file mode 100644
+index 0000000..93cc07f
+--- /dev/null
++++ b/support/startup/faults/fleet.py
+@@ -0,0 +1,23 @@
++import os,random,subprocess as sp,sys,csv,statistics as st
++env=dict(LANG='C.UTF-8',HOME='/tmp',PATH='/bin:/usr/bin',SHELL='/bin/bash',TERM='dumb')
++env.update({f'V{n}':'x'*48 for n in range(25)})
++out=csv.writer(sys.stdout)
++out.writerow(['round','binary','count','rss','pss','anon'])
++rng=random.Random(31)
++for r in range(11):
++ for b in rng.sample(sys.argv[1:],len(sys.argv)-1):
++  ps=[]
++  try:
++   for count in (1,4,16,32):
++    while len(ps)<count:
++     p=sp.Popen(['bash','-c','echo READY; read v'],executable='./'+b,env=env,stdin=-1,stdout=-1)
++     ps.append(p)
++     assert p.stdout.readline()==b'READY\n'
++    vals=[]
++    for p in ps:
++     a={s.split()[0]:int(s.split()[1]) for s in open(f'/proc/{p.pid}/smaps_rollup') if s.startswith(('Anonymous:','Pss:','Rss:'))}
++     vals.append([a[k] for k in ('Rss:','Pss:','Anonymous:')])
++    out.writerow([r,b,count,*map(st.mean,zip(*vals))])
++  finally:
++   for p in ps:p.communicate(b'Y\n')
++   assert all(p.returncode==0 for p in ps)
+diff --git a/support/startup/faults/lab/modes.py b/support/startup/faults/lab/modes.py
+new file mode 100644
+index 0000000..46ac7a8
+--- /dev/null
++++ b/support/startup/faults/lab/modes.py
+@@ -0,0 +1,70 @@
++import os,random,sys,time,tempfile,pathlib as pl,csv,subprocess as sp
++rng=random.Random(312)
++bins=sys.argv[1:]
++w=csv.writer(sys.stdout)
++w.writerow(['case','round','bin','cpu_us','wall_us','anon','rss','pss'])
++with tempfile.TemporaryDirectory() as root:
++ d=pl.Path(root)
++ for i,b in enumerate(bins):
++  (d/str(i)).mkdir()
++  (d/str(i)/'bash').symlink_to(os.path.abspath(b))
++ env=dict(PATH='/usr/local/bin:/usr/bin:/bin',HOME=root,SHELL='/bin/bash',LANG='en_US.UTF-8',TERM='xterm-256color',
++   USER='demo',LOGNAME='demo',PWD=os.getcwd(),OLDPWD='/tmp',SHLVL='1',EDITOR='vi',PAGER='less',TZ='UTC',
++   XDG_SESSION_TYPE='tty',XDG_CACHE_HOME='/tmp/cache',XDG_CONFIG_HOME='/tmp/config',TMPDIR='/tmp',COLUMNS='80',
++   LINES='24',COLORTERM='truecolor',HOSTNAME='builder',HISTSIZE='2000',MAIL='/var/mail/demo',LESS='-R',DISPLAY=':0',
++   CI='true',BUILD_DIR='/tmp/build',CC='gcc',CFLAGS='-O2 -g',MAKEFLAGS='-j4')
++ rc='export DEMO=hi; alias ll="ls -l"; f(){ test "$DEMO" = hi; }; f'
++ (d/'.bashrc').write_text(rc+'\n')
++ commands={'colon':':','file':'x=abc; test "${x^^}" = ABC','env-shebang':'x=abc; test "${x^^}" = ABC','external':'/bin/true',
++ 'interactive':':','load':'enable -f "$MOD/basename" basename && builtin basename /a/b >/dev/null',
++ 'arithmetic':'for ((i=0;i<8000;i++)); do ((v=i+1)); done; test "$v" = 8000',
++ 'strings':'a=foo/bar; for ((i=0;i<3000;i++)); do x=${a##*/}; done; test "$x" = bar'}
++ if os.getenv('EXTRA'):
++  commands={
++   'assoc':"""declare -A a; for ((i=0;i<1700;i++)); do a[key$i]=v$i; done; [[ ${a[key1599]} == v1599 ]]""",
++   'read':"""printf -v src '%s:%s\\n' {1..2400}; while IFS=: read -r a b; do [[ -n $a ]] && last=$b; done <<< "$src"; [[ $last == 2400 ]]""",
++   'regex':"""for ((i=0;i<700;i++)); do [[ val-123 =~ ^(val)-([0-9]+)$ ]] || exit 5; done; [[ ${BASH_REMATCH[2]} = 123 ]]""",
++   'functions':"""f(){ local x="$1"; [[ $x = ok ]]; }; for ((i=0;i<1800;i++)); do f ok || exit 5; done""",
++   'unicode':"""x=äüö; for ((i=0;i<1800;i++)); do y=${x^^}; done; [[ $y == ÄÜÖ ]]""",
++   'printf':"""for ((i=0;i<1600;i++)); do printf -v a '%08d' "$i"; done; [[ $a == 00001599 ]]""",
++   'case':"""for x in {1..2400}; do case $x in 24*) v=$x;; *1) :;; esac; done; [[ $v = 2400 ]]"""}
++ for name,code in commands.items():
++  if os.getenv('ONLY') and name not in os.getenv('ONLY').split(','):continue
++  n=int(os.getenv('BATCH',12)) if name not in ('arithmetic','strings') else 1
++  for marker in (False,True):
++   script=d/('s'+str(marker))
++   script.write_text('#!/usr/bin/env bash\n'+code+('\necho READY; read line' if marker else '')+'\n')
++   script.chmod(0o700)
++  def test(b,count,marker):
++   path=str(d/str(bins.index(b))/'bash')
++   e=env.copy()
++   if os.getenv('TEST_LANG'):e['LANG']=os.environ['TEST_LANG']
++   e['PATH']=os.path.dirname(path)+':'+e['PATH']
++   if name=='load': e['MOD']=os.path.abspath(os.environ['MODULES'])
++   script=str(d/('s'+str(marker)))
++   args=['bash','-c',code+('; echo READY; read line' if marker else '')]
++   if name=='file':args=['bash',script]
++   if name=='env-shebang':args=[script];path=script
++   if name=='interactive':args[1]='-ic'
++   if marker:
++    with sp.Popen(args,executable=path,env=e,stdin=-1,stdout=-1,stderr=-3) as p:
++     assert p.stdout.readline()==b'READY\n'
++     stats={l.split()[0]:int(l.split()[1]) for l in open(f'/proc/{p.pid}/smaps_rollup') if l.startswith(('Anonymous:','Rss:','Pss:'))}
++     p.communicate(b'ok\n')
++     assert p.returncode==0
++     return tuple(stats[k] for k in ('Anonymous:','Rss:','Pss:'))
++   cpu=0
++   actions=[(os.POSIX_SPAWN_OPEN,2,'/dev/null',os.O_WRONLY,0)] if name=='interactive' else []
++   t=time.perf_counter_ns()
++   for _ in range(count):
++    p=os.posix_spawn(path,args,e,file_actions=actions)
++    _,s,r=os.wait4(p,0)
++    assert not s,(b,name,s)
++    cpu+=r.ru_utime+r.ru_stime
++   return cpu*1e6/count,(time.perf_counter_ns()-t)/1000/count
++  for b in bins:test(b,2,False)
++  for i in range(int(os.getenv('ROUNDS',21))):
++   for b in rng.sample(bins,len(bins)):
++    w.writerow([name,i,b,*test(b,n,False),*test(b,1,True)])
++  sys.stdout.flush()
++  print(name,file=sys.stderr,flush=True)
+diff --git a/support/startup/faults/lab/relink.py b/support/startup/faults/lab/relink.py
+new file mode 100644
+index 0000000..ba28104
+--- /dev/null
++++ b/support/startup/faults/lab/relink.py
+@@ -0,0 +1,16 @@
++"""Relink the two DSOs from a local trusted glibc build log."""
++import pathlib as pl,sys,shlex,subprocess as sp,os
++p=pl.Path
++d=p('build').resolve()
++src=p('glibc-2.41').resolve()
++out=p(sys.argv[1]).resolve()
++out.mkdir(exist_ok=True)
++for soname,target,cwd in [('ld.so','elf/ld.so.new',src/'elf'),('libc.so.6','libc.so',src)]:
++ lines=[l for l in (d/'log').read_text().replace(chr(92)+chr(10),' ').expandtabs().splitlines() if l.startswith('gcc ') and ' -o '+str(d/target)+' ' in l and '-shared' in l]
++ assert len(lines)==1,(target,len(lines))
++ cmd=shlex.split(lines[0])
++ cmd[cmd.index('-o')+1]=str(out/soname)
++ cmd+=['-Wl,-Map='+str(out/(soname+'.map'))]
++ if len(sys.argv)>2 and sys.argv[2]=='isolate':cmd+=['-Wl,-T,'+str(p(soname+'.sep').resolve())]
++ elif len(sys.argv)>2:cmd+=['-Wl,--section-ordering-file='+str(p(sys.argv[2],soname+'.ld').resolve())]
++ sp.run(cmd,cwd=cwd,check=True)
+diff --git a/support/startup/faults/lab/report.py b/support/startup/faults/lab/report.py
+new file mode 100644
+index 0000000..fd1293e
+--- /dev/null
++++ b/support/startup/faults/lab/report.py
+@@ -0,0 +1,18 @@
++from collections import defaultdict
++import csv,statistics as st,random,sys
++rng=random.Random(27)
++d=defaultdict(dict)
++for r in csv.DictReader(open(sys.argv[1])):
++ d[r['case']].setdefault(r['bin'],[]).append([float(r[k]) for k in ('cpu_us','wall_us','anon','rss','pss')])
++w=csv.writer(sys.stdout)
++w.writerow(['case','binary','cpu_us','wall_us','anon_kib','rss_kib','pss_kib','cpu_saved_pct','lower95','upper95'])
++for k,g in d.items():
++ a=[r[0] for r in g[sys.argv[2]]]
++ for name,v in g.items():
++  b=[r[0] for r in v]
++  if len(a)!=len(b):continue
++  idx=range(len(a))
++  def delta(j):
++   return 100*(1-st.median(b[i] for i in j)/st.median(a[i] for i in j))
++  ci=sorted(delta(rng.choices(idx,k=len(a))) for _ in range(2000))
++  w.writerow([k,name,*[round(x,1) for x in [*map(st.median,zip(*v)),delta(idx),ci[50],ci[-51]]]])
+diff --git a/support/startup/faults/lab/trace/diverse/ld.so.ld b/support/startup/faults/lab/trace/diverse/ld.so.ld
+new file mode 100644
+index 0000000..b94539d
+--- /dev/null
++++ b/support/startup/faults/lab/trace/diverse/ld.so.ld
+@@ -0,0 +1,180 @@
++.text : {
++ *(.text._dl_start)
++ *(.text.__rtld_malloc_init_stubs)
++ *(.text._dl_setup_hash)
++ *(.text._dl_sysdep_start)
++ *(.text._dl_sysdep_parse_arguments)
++ *(.text.__GI___tunables_init)
++ *(.text._dl_sort_maps_init)
++ *(.text.__GI___tunable_get_val)
++ *(.text.__brk)
++ *(.text._dl_x86_init_cpu_features)
++ *(.text.init_cpu_features.constprop.0)
++ *(.text.get_common_indices.constprop.0)
++ *(.text.update_active.constprop.0)
++ *(.text.__GI___tunable_set_val)
++ *(.text.do_tunable_update_val)
++ *(.text.__sbrk)
++ *(.text.dl_main)
++ *(.text.__tls_pre_init_tp)
++ *(.text._dl_next_ld_env_entry)
++ *(.text._dl_new_object)
++ *(.text.__minimal_calloc)
++ *(.text.__minimal_malloc)
++ *(.text._dl_add_to_namespace_list)
++ *(.text.rtld_mutex_dummy)
++ *(.text._dl_process_pt_gnu_property)
++ *(.text._dl_init_paths)
++ *(.text._dl_important_hwcaps)
++ *(.text._dl_hwcaps_subdirs_active)
++ *(.text._dl_hwcaps_split_masked)
++ *(.text._dl_hwcaps_split)
++ *(.text._dl_hwcaps_contains)
++ *(.text.copy_hwcaps)
++ *(.text._dl_dst_count)
++ *(.text.__strdup)
++ *(.text._dl_debug_initialize)
++ *(.text._dl_count_modids)
++ *(.text.__GI__dl_debug_state)
++ *(.text._dl_audit_activity_map)
++ *(.text.__GI__dl_catch_exception)
++ *(.text._dl_map_object)
++ *(.text._dl_name_match_p)
++ *(.text.open_verify.constprop.0)
++ *(.text.__GI___open64_nocancel)
++ *(.text.__GI___read_nocancel)
++ *(.text._dl_map_object_from_fd)
++ *(.text.__GI___fstat64)
++ *(.text.__mmap64)
++ *(.text.__set_vma_name)
++ *(.text.__GI___close_nocancel)
++ *(.text._dl_notify_new_object)
++ *(.text._dl_debug_update)
++ *(.text._dl_audit_objopen)
++ *(.text.__access)
++ *(.text._dl_map_object_deps)
++ *(.text.openaux)
++ *(.text.cache_rpath)
++ *(.text._dl_load_cache_lookup)
++ *(.text._dl_sysdep_read_whole_file)
++ *(.text.search_cache)
++ *(.text._dl_cache_libcmp)
++ *(.text.__GI___pread64_nocancel)
++ *(.text._dl_assign_tls_modid)
++ *(.text.__libc_scratch_buffer_set_array_size)
++ *(.text._dl_sort_maps)
++ *(.text.dfs_traversal.part.0)
++ *(.text._dl_receive_error)
++ *(.text.version_check_doit)
++ *(.text._dl_check_all_versions)
++ *(.text._dl_check_map_versions)
++ *(.text.init_tls)
++ *(.text._dl_tls_static_surplus_init)
++ *(.text._dl_determine_tlsoffset)
++ *(.text._dl_allocate_tls_storage)
++ *(.text.allocate_dtv)
++ *(.text.__tls_init_tp)
++ *(.text._dl_relocate_object)
++ *(.text._dl_relocate_object_no_relro)
++ *(.text._dl_lookup_symbol_x)
++ *(.text.do_lookup_x)
++ *(.text.check_match)
++ *(.text._dl_protect_relro)
++ *(.text._dl_add_to_slotinfo)
++ *(.text._dl_tls_initial_modid_limit_setup)
++ *(.text.__GI__dl_allocate_tls_init)
++ *(.text._dl_find_object_init)
++ *(.text._dl_find_object_from_map)
++ *(.text._dlfo_process_initial)
++ *(.text._dlfo_sort_mappings)
++ *(.text.__x86_cpu_features_ifunc)
++ *(.text.__rtld_mutex_init)
++ *(.text._dl_lookup_direct)
++ *(.text.__rtld_malloc_init_real)
++ *(.text.lookup_malloc_symbol)
++ *(.text._dl_call_libc_early_init)
++ *(.text._dl_fixup)
++ *(.text._dl_sysdep_start_cleanup)
++ *(.text._dl_audit_activity_nsid)
++ *(.text._dl_unload_cache)
++ *(.text._dl_init)
++ *(.text.call_init)
++ *(.text._dl_audit_preinit)
++ *(.text)
++ *(.text.__GI___tunable_is_initialized)
++ *(.text.handle_amd)
++ *(.text.handle_intel.constprop.0)
++ *(.text.intel_check_word.constprop.0)
++ *(.text.get_common_cache_info.constprop.0)
++ *(.text.fillin_rpath.isra.0)
++ *(.text.__strsep)
++ *(.text.expand_dynamic_string_token)
++ *(.text.__minimal_free)
++ *(.text.handle_preload_list)
++ *(.text.strcspn)
++ *(.text.do_preload)
++ *(.text._dl_catch_error)
++ *(.text.map_doit)
++ *(.text.open_path)
++ *(.text.__GI___stat64)
++ *(.text.__GI___fstatat64)
++ *(.text._dl_fini)
++ *(.text._dl_call_fini)
++ *(.text._dl_audit_objclose)
++ *(.text.__GI__dl_signal_exception)
++ *(.text._dl_signal_cexception)
++ *(.text.__GI__dl_exception_create_format)
++ *(.text.dl_open_worker)
++ *(.text.call_dl_init)
++ *(.text.__GI__dl_find_dso_for_object)
++ *(.text._dl_open)
++ *(.text.dl_open_worker_begin)
++ *(.text.__getcwd)
++ *(.text._dl_find_object_update)
++}
++
++.rodata : {
++ *(.rodata.tunable_env_alias_list)
++ *(.rodata._dl_call_libc_early_init.str1.1)
++ *(.rodata.CSWTCH.82)
++ *(.rodata.init_cpu_features.constprop.0)
++ *(.rodata.intel_02_known)
++ *(.rodata._dl_help.str1.8)
++ *(.rodata.cst16)
++ *(.rodata.print_uname.str1.1)
++ *(.rodata._dl_relocate_object_no_relro.str1.8)
++}
++.data.rel.ro : {
++ *(.data.rel.ro.local)
++ *(.data.rel.ro.local.rfv.9)
++ *(.data.rel.ro.local.__x86_cpu_features_p)
++}
++.data : {
++ *(.data._rtld_global)
++ *(.data.prctl_supported.0)
++}
++.bss : {
++ *(.bss._dl_rtld_map)
++ *(.bss.__environ)
++ *(.bss._rseq_align)
++ *(.bss.__curbrk)
++ *(.bss.alloc_end)
++ *(.bss.alloc_ptr)
++ *(.bss.alloc_last_block)
++ *(.bss._dl_rtld_libname)
++ *(.bss.newname.3)
++ *(.bss._dl_hwcaps_priorities)
++ *(.bss._dl_hwcaps_priorities_length)
++ *(.bss.max_dirnamelen)
++ *(.bss.__rtld_tls_init_tp_called)
++ *(.bss.rtld_catch_notls)
++ *(.bss.rtld_errno)
++ *(.bss.cache)
++ *(.bss.cachesize)
++ *(.bss.cache_new)
++ *(.bss.receiver)
++ *(.bss._dl_tls_threads_in_update)
++ *(.bss.__GI___nptl_initial_report_events)
++ *(.bss.relocate_time)
++ *(.bss.glibc_hwcaps_priorities_length)
++}
+diff --git a/support/startup/faults/lab/trace/diverse/libc.so.6.ld b/support/startup/faults/lab/trace/diverse/libc.so.6.ld
+new file mode 100644
+index 0000000..53353ae
+--- /dev/null
++++ b/support/startup/faults/lab/trace/diverse/libc.so.6.ld
+@@ -0,0 +1,517 @@
++.text : {
++ *(.text.__x86_cacheinfo_ifunc)
++ *(.text.__strnlen_ifunc)
++ *(.text.strpbrk_ifunc)
++ *(.text.strcmp_ifunc)
++ *(.text.__wcsnlen_ifunc)
++ *(.text.memset_ifunc)
++ *(.text.__wcslen_ifunc)
++ *(.text.__memrchr_ifunc)
++ *(.text.__wcsncpy_ifunc)
++ *(.text.__new_memcpy_ifunc)
++ *(.text.__wcschr_ifunc)
++ *(.text.strchr_ifunc)
++ *(.text.strrchr_ifunc)
++ *(.text.__wcscmp_ifunc)
++ *(.text.__stpncpy_ifunc)
++ *(.text.__wmemchr_ifunc)
++ *(.text.strncmp_ifunc)
++ *(.text.__strcasecmp_ifunc)
++ *(.text.strcspn_ifunc)
++ *(.text.__wcscpy_ifunc)
++ *(.text.strcat_ifunc)
++ *(.text.__strncasecmp_l_ifunc)
++ *(.text.__strchrnul_ifunc)
++ *(.text.memcmp_ifunc)
++ *(.text.__wmemset_ifunc)
++ *(.text.strcpy_ifunc)
++ *(.text.__strcasecmp_l_ifunc)
++ *(.text.__wcscat_ifunc)
++ *(.text.strlen_ifunc)
++ *(.text.strncpy_ifunc)
++ *(.text.__wmemcmp_ifunc)
++ *(.text.__stpcpy_ifunc)
++ *(.text.__libc_memmove_ifunc)
++ *(.text.memchr_ifunc)
++ *(.text.strspn_ifunc)
++ *(.text.__wcpncpy_ifunc)
++ *(.text.__mempcpy_ifunc)
++ *(.text.__strncasecmp_ifunc)
++ *(.text.__libc_early_init)
++ *(.text.__GI___ctype_init)
++ *(.text.__GI___getrlimit64)
++ *(.text.__pthread_tunables_init)
++ *(.text.__getrandom_early_init)
++ *(.text.__lll_elision_init)
++ *(.text.startup._init_first)
++ *(.text.__init_misc)
++ *(.text.startup.check_stdfiles_vtables)
++ *(.text.startup._IO_stdfiles_init)
++ *(.text.__libc_start_main_impl)
++ *(.text.__GI___cxa_atexit)
++ *(.text.__internal_atexit)
++ *(.text.__new_exitfn)
++ *(.text.__libc_start_call_main)
++ *(.text.__sigjmp_save)
++ *(.text.__libc_open64)
++ *(.text.__syscall_cancel)
++ *(.text.__internal_syscall_cancel)
++ *(.text.__GI___fileno)
++ *(.text.ttyname)
++ *(.text.__GI___tcgetattr)
++ *(.text.__GI_setlocale)
++ *(.text.___pthread_rwlock_wrlock)
++ *(.text.__GI_getenv)
++ *(.text._nl_find_locale)
++ *(.text.__GI___memmem)
++ *(.text._nl_load_locale_from_archive)
++ *(.text.__GI___sysconf)
++ *(.text.__GI___getpagesize)
++ *(.text._nl_normalize_codeset)
++ *(.text.__GI___libc_malloc)
++ *(.text.ptmalloc_init.part.0)
++ *(.text.tcache_init.part.0)
++ *(.text._int_malloc)
++ *(.text.sysmalloc)
++ *(.text.__glibc_morecore)
++ *(.text.__GI___sbrk)
++ *(.text.__brk)
++ *(.text.alloc_perturb)
++ *(.text.__GI___libc_free)
++ *(.text.__GI___open64_nocancel)
++ *(.text._nl_expand_alias)
++ *(.text.read_alias_file)
++ *(.text._IO_new_fopen)
++ *(.text.__fopen_internal)
++ *(.text._IO_no_init)
++ *(.text._IO_old_init)
++ *(.text._IO_new_file_init_internal)
++ *(.text.__GI__IO_link_in)
++ *(.text.__GI___libc_cleanup_push_defer)
++ *(.text.__GI___libc_cleanup_pop_restore)
++ *(.text._IO_new_file_fopen)
++ *(.text.__GI__IO_file_open)
++ *(.text.__GI__IO_un_link)
++ *(.text.__GI__IO_un_link.part.0)
++ *(.text._nl_explode_name)
++ *(.text._nl_make_l10nflist)
++ *(.text._nl_load_locale)
++ *(.text.__GI___fstat64)
++ *(.text.__GI___mmap64)
++ *(.text.__GI___close_nocancel)
++ *(.text._nl_intern_locale_data)
++ *(.text.__gconv_compare_alias)
++ *(.text.__gconv_load_conf)
++ *(.text.___pthread_once)
++ *(.text.__pthread_once_slow.isra.0)
++ *(.text.__GI___pthread_cleanup_push)
++ *(.text.__gconv_read_conf)
++ *(.text.__gconv_load_cache)
++ *(.text.__GI___pthread_cleanup_pop)
++ *(.text.__gconv_compare_alias_cache)
++ *(.text.find_module_idx)
++ *(.text.__hash_string)
++ *(.text.__GI___strndup)
++ *(.text.__GI___strdup)
++ *(.text.new_composite_name)
++ *(.text._nl_postload_ctype)
++ *(.text.___pthread_rwlock_unlock)
++ *(.text.__bindtextdomain)
++ *(.text.set_binding_values.part.0)
++ *(.text.__textdomain)
++ *(.text.__ctype_get_mb_cur_max)
++ *(.text.__GI_nl_langinfo)
++ *(.text.__GI___nl_langinfo_l)
++ *(.text.mblen)
++ *(.text.__wcsmbs_load_conv)
++ *(.text.__libc_calloc)
++ *(.text.__gconv_find_transform)
++ *(.text.__gconv_lookup_cache)
++ *(.text.__gconv_get_builtin_trans)
++ *(.text.__GI___sigprocmask)
++ *(.text.__GI___pthread_sigmask)
++ *(.text.__gettimeofday_ifunc)
++ *(.text.__GI__IO_setvbuf)
++ *(.text.__GI_qsort)
++ *(.text.__GI___qsort_r)
++ *(.text.indirect_msort_with_tmp)
++ *(.text.msort_with_tmp.part.0)
++ *(.text._int_free_chunk)
++ *(.text._int_free_merge_chunk)
++ *(.text._int_free_create_chunk)
++ *(.text._int_free_maybe_consolidate.part.0)
++ *(.text.__GI_sigemptyset)
++ *(.text.__GI___sigaction)
++ *(.text.__GI___libc_sigaction)
++ *(.text.__GI_sigismember)
++ *(.text.__gethostname)
++ *(.text.__GI___stat64)
++ *(.text.__GI___fstatat64)
++ *(.text.__GI___errno_location)
++ *(.text.__GI___snprintf)
++ *(.text.__vsnprintf_internal)
++ *(.text.__printf_buffer)
++ *(.text.__printf_buffer_write)
++ *(.text._itoa_word)
++ *(.text.__printf_buffer_done)
++ *(.text.__GI_tcgetpgrp)
++ *(.text.__GI___ioctl)
++ *(.text.__get_child_max)
++ *(.text.__ctype_b_loc)
++ *(.text.__GI___dcgettext)
++ *(.text.__dcigettext)
++ *(.text.___pthread_rwlock_rdlock)
++ *(.text.__current_locale_name)
++ *(.text.__GI___tfind)
++ *(.text._nl_find_domain)
++ *(.text._nl_load_domain)
++ *(.text._nl_find_msg)
++ *(.text.__GI___libc_realloc)
++ *(.text._int_realloc)
++ *(.text.__GI___fflush_unlocked)
++ *(.text._IO_new_file_sync)
++ *(.text.__fpurge)
++ *(.text)
++ *(.text.__GI_sigaddset)
++ *(.text.__printf)
++ *(.text.__printf_buffer_to_file_switch)
++ *(.text.__printf_buffer_flush_to_file)
++ *(.text.__printf_buffer_to_file_init)
++ *(.text.__printf_buffer_to_file_done)
++ *(.text.__vfprintf_internal)
++ *(.text.__GI__IO_file_doallocate)
++ *(.text.clearerr_unlocked)
++ *(.text.new_do_write)
++ *(.text._IO_new_do_write)
++ *(.text._IO_new_file_overflow)
++ *(.text.__GI__IO_file_stat)
++ *(.text._IO_new_file_write)
++ *(.text._IO_new_file_xsputn)
++ *(.text.__GI___overflow)
++ *(.text.__GI__IO_setb)
++ *(.text.__GI__IO_doallocbuf)
++ *(.text.__GI__IO_default_xsputn)
++ *(.text.evex)
++ *(.text.evex512)
++ *(.text.__cache_sysconf)
++ *(.text.__GI___access)
++ *(.text.__euidaccess)
++ *(.text.__GI___getcwd)
++ *(.text.__isatty)
++ *(.text.__lseek64)
++ *(.text.__GI___libc_read)
++ *(.text.__GI___libc_write)
++ *(.text.__gconv_transform_utf8_internal)
++ *(.text.__libc_siglongjmp)
++ *(.text._longjmp_unwind)
++ *(.text.__GI___isoc23_strtol)
++ *(.text.__GI_____strtol_l_internal)
++ *(.text.__GI___pthread_cleanup_upto)
++ *(.text.malloc_consolidate)
++ *(.text.__GI___mbrtowc)
++ *(.text.__GI___iswalnum)
++ *(.text.__GI___iswlower)
++ *(.text.__GI___towupper)
++ *(.text.__GI__dl_mcount_wrapper_check)
++ *(.text.systrim.constprop.0)
++ *(.text.avx)
++ *(.text.__gettimeofday_syscall)
++ *(.text.__GI_exit)
++ *(.text.__run_exit_handlers)
++ *(.text.__GI___call_tls_dtors)
++ *(.text.___pthread_mutex_lock)
++ *(.text.___pthread_mutex_unlock)
++ *(.text.__GI___pthread_mutex_unlock_usercnt)
++ *(.text.__cxa_finalize)
++ *(.text.__unregister_atfork)
++ *(.text._IO_cleanup)
++ *(.text.__GI__IO_flush_all)
++ *(.text.__GI__exit)
++ *(.text.__GI___isoc23_strtoul)
++ *(.text.__GI_____strtoul_l_internal)
++ *(.text.__getline)
++ *(.text._IO_new_fclose)
++ *(.text.__GI___getdelim)
++ *(.text.__GI__IO_getline_info)
++ *(.text.__GI__IO_getline)
++ *(.text._IO_seekoff_unlocked)
++ *(.text.__fseeko)
++ *(.text.__GI___ftello)
++ *(.text.__GI___fgets_unlocked)
++ *(.text._IO_new_file_close_it)
++ *(.text._IO_new_file_finish)
++ *(.text._IO_new_file_underflow)
++ *(.text._IO_new_file_seekoff)
++ *(.text.__GI__IO_file_read)
++ *(.text.__GI__IO_file_seek)
++ *(.text.__GI__IO_file_close)
++ *(.text.__GI__IO_switch_to_get_mode)
++ *(.text.__GI__IO_free_backup_area)
++ *(.text.__GI___underflow)
++ *(.text.__GI___uflow)
++ *(.text.__GI__IO_default_uflow)
++ *(.text.__GI__IO_default_finish)
++ *(.text.__GI__IO_unsave_markers)
++ *(.text.unlink_chunk.isra.0)
++ *(.text.__strstr_generic)
++ *(.text.__GI___file_is_unchanged)
++ *(.text.__GI___file_change_detection_for_path)
++ *(.text.__GI___file_change_detection_for_fp)
++ *(.text.__GI___read_nocancel)
++ *(.text.__GI___libc_allocate_once_slow)
++ *(.text.__GI___nss_passwd_lookup2)
++ *(.text.__nss_action_allocate)
++ *(.text.__nss_action_parse)
++ *(.text.name_to_database_index)
++ *(.text.global_state_allocate)
++ *(.text.nss_database_check_reload_and_get)
++ *(.text.__GI___nss_database_get)
++ *(.text.__GI___nss_files_fopen)
++ *(.text.__nss_files_functions)
++ *(.text.module_load_builtin.isra.0)
++ *(.text.module_load)
++ *(.text.__nss_module_allocate)
++ *(.text.__nss_module_get_function)
++ *(.text.__GI___nss_parse_line_result)
++ *(.text.__GI___nss_readline)
++ *(.text.__GI___nss_lookup)
++ *(.text.__GI___nss_next2)
++ *(.text.__GI__nss_files_parse_pwent)
++ *(.text.endpwent)
++ *(.text.getpwuid)
++ *(.text.__getpwuid_r)
++ *(.text.internal_getent)
++ *(.text.__GI__nss_files_getpwuid_r)
++ *(.text.nscd_getpw_r)
++ *(.text.__nscd_getpwuid_r)
++ *(.text.open_socket)
++ *(.text.__nscd_get_mapping)
++ *(.text.__nscd_get_map_ref)
++ *(.text.__nscd_open_socket)
++ *(.text.__GI__IO_puts)
++ *(.text._dlerror_run)
++ *(.text.dlopen_doit)
++ *(.text.___dlopen)
++ *(.text.dlsym_doit)
++ *(.text.___dlsym)
++ *(.text.sse4.2)
++ *(.text.__GI___close)
++ *(.text.__GI___dup2)
++ *(.text.__GI___libc_fcntl64)
++ *(.text.__fcntl64_nocancel_adjusted)
++ *(.text.do_sym)
++ *(.text._dl_sym)
++ *(.text.__gconv_transform_internal_utf8)
++ *(.text.__mbsinit)
++ *(.text.__mbsnrtowcs)
++ *(.text.wcsdup)
++ *(.text.__wcsrtombs)
++}
++
++.rodata : {
++ *(.rodata._nl_C_name)
++ *(.rodata.check_one_fd.str1.1)
++ *(.rodata._nl_category_name_idxs)
++ *(.rodata._nl_category_names)
++ *(.rodata._nl_POSIX_name)
++ *(.rodata._nl_find_locale.str1.1)
++ *(.rodata.__GI___sysconf)
++ *(.rodata._nl_C_LC_CTYPE_class)
++ *(.rodata._nl_C_LC_CTYPE_tolower)
++ *(.rodata.aliasfile.0)
++ *(.rodata._IO_new_file_fopen)
++ *(.rodata._nl_default_locale_path)
++ *(.rodata._nl_category_num_items)
++ *(.rodata._nl_intern_locale_data)
++ *(.rodata._nl_value_type_LC_IDENTIFICATION)
++ *(.rodata.codeset_idx.2)
++ *(.rodata._nl_C_LC_CTYPE_toupper)
++ *(.rodata._nl_value_type_LC_MEASUREMENT)
++ *(.rodata._nl_value_type_LC_MESSAGES)
++ *(.rodata._nl_value_type_LC_ADDRESS)
++ *(.rodata._nl_value_type_LC_NAME)
++ *(.rodata._nl_value_type_LC_PAPER)
++ *(.rodata._nl_category_name_sizes)
++ *(.rodata._nl_value_type_LC_MONETARY)
++ *(.rodata._nl_value_type_LC_COLLATE)
++ *(.rodata._nl_value_type_LC_TIME)
++ *(.rodata._nl_value_type_LC_NUMERIC)
++ *(.rodata._nl_value_type_LC_CTYPE)
++ *(.rodata._nl_find_msg.str1.1)
++ *(.rodata._nl_default_default_domain)
++ *(.rodata.jump_table)
++ *(.rodata.step0_jumps.7)
++ *(.rodata.__GI__itoa_lower_digits)
++}
++.data.rel.ro : {
++ *(.data.rel.ro.local.__dso_handle)
++ *(.data.rel.ro.local._nl_C_LC_ADDRESS)
++ *(.data.rel.ro.local._nl_C_LC_COLLATE)
++ *(.data.rel.ro.local._nl_C_LC_CTYPE)
++ *(.data.rel.ro.local.lc_ctype_data)
++ *(.data.rel.ro.local._nl_C_LC_IDENTIFICATION)
++ *(.data.rel.ro.local._nl_C_LC_MEASUREMENT)
++ *(.data.rel.ro.local._nl_C_LC_MESSAGES)
++ *(.data.rel.ro.local._nl_C_LC_MONETARY)
++ *(.data.rel.ro.local._nl_C_LC_NAME)
++ *(.data.rel.ro.local._nl_C_LC_NUMERIC)
++ *(.data.rel.ro.local._nl_C_LC_PAPER)
++ *(.data.rel.ro.local._nl_C_LC_TELEPHONE)
++ *(.data.rel.ro.local._nl_C_LC_TIME)
++ *(.data.rel.ro.local.__gettext_germanic_plural)
++ *(.data.rel.ro.local.infosev)
++ *(.data.rel.ro.local.warningsev)
++ *(.data.rel.ro.local.errorsev)
++ *(.data.rel.ro.local.haltsev)
++ *(.data.rel.ro.local.nosev)
++ *(.data.rel.ro.local)
++ *(.data.rel.ro.local.tryfunc.0)
++ *(.data.rel.ro.local._sys_errlist_internal)
++ *(.data.rel.ro.local.__sys_sigabbrev)
++ *(.data.rel.ro.local.__sys_siglist)
++ *(.data.rel.ro.local.__wcsmbs_gconv_fcts_c)
++ *(.data.rel.ro.local.argp_version_argp)
++ *(.data.rel.ro.local.argp_version_options)
++ *(.data.rel.ro.local.argp_default_argp)
++ *(.data.rel.ro.local.argp_default_options)
++ *(.data.rel.ro.local.h_errlist)
++ *(.data.rel.ro.local.ops)
++ *(.data.rel.ro.local.client_ops)
++ *(.data.rel.ro.local.reply_dscrm)
++ *(.data.rel.ro.local.server_ops)
++ *(.data.rel.ro.local.xdrrec_ops)
++ *(.data.rel.ro.local.unix_ops)
++ *(.data.rel.ro.local.svcunix_rendezvous_op)
++ *(.data.rel.ro.local.svcunix_op)
++ *(.data.rel.ro.local.authdes_ops)
++ *(.data.rel.ro.local.auth_unix_ops)
++ *(.data.rel.ro.local.tcp_ops)
++ *(.data.rel.ro.local.udp_ops)
++ *(.data.rel.ro.local.svctcp_rendezvous_op)
++ *(.data.rel.ro.local.svctcp_op)
++ *(.data.rel.ro.local.svcudp_op)
++ *(.data.rel.ro.local.xdrmem_ops)
++ *(.data.rel.ro.local.xdrstdio_ops)
++ *(.data.rel.ro.map)
++ *(.data.rel.ro._nl_category_postload)
++ *(.data.rel.ro._nl_C_locobj)
++ *(.data.rel.ro.to_mb)
++ *(.data.rel.ro.to_wc)
++ *(.data.rel.ro.svcauthsw)
++ *(.data.rel.ro.local.__x86_cacheinfo_p)
++}
++.data : {
++ *(.data.rel.local.builtin_modules)
++ *(.data.rel._nl_global_locale)
++ *(.data.rel.local.__ctype32_toupper)
++ *(.data.rel.local.__ctype32_tolower)
++ *(.data.rel.local.__ctype_toupper)
++ *(.data.rel.local.__ctype_tolower)
++ *(.data.rel.local.__ctype32_b)
++ *(.data.rel.local.__ctype_b)
++ *(.data.rel.local._nl_current_default_domain)
++ *(.data.rel.local.__quick_exit_funcs)
++ *(.data.rel.local.__exit_funcs)
++ *(.data.rel.local.severity_list)
++ *(.data.rel.local.unsafe_state)
++ *(.data.rel.local.DW.ref.__gcc_personality_v0)
++ *(.data.rel._IO_2_1_stderr_)
++ *(.data.rel.local._IO_wide_data_2)
++ *(.data.rel._IO_2_1_stdout_)
++ *(.data.rel.local._IO_wide_data_1)
++ *(.data.rel.local._IO_2_1_stdin_)
++ *(.data.rel.local._IO_wide_data_0)
++ *(.data.rel.local.main_arena)
++ *(.data.rel.local.obstack_alloc_failed_handler)
++ *(.data.rel.local.__tzname)
++ *(.data.rel.local.__progname)
++ *(.data.rel.local.__progname_full)
++ *(.data.rel.local.default_overflow_region)
++ *(.data.rel.local.__libc_utmp_file_name)
++ *(.data.rel.__GI__IO_list_all)
++ *(.data.rel.stderr)
++ *(.data.rel.stdin)
++ *(.data.rel.stdout)
++ *(.data.rel.__nptl_rtld_global)
++ *(.data.__x86_data_cache_size)
++ *(.data.__x86_data_cache_size_half)
++ *(.data.__x86_shared_cache_size)
++ *(.data.__x86_shared_cache_size_half)
++ *(.data.__x86_rep_movsb_threshold)
++ *(.data.__x86_rep_stosb_threshold)
++ *(.data.__elision_aconf)
++ *(.data.__fpu_control)
++ *(.data.mp_)
++}
++.bss : {
++ *(.bss.__libc_argc)
++ *(.bss.__gconv_lock)
++ *(.bss.__gconv_alias_db)
++ *(.bss.modcounter.0)
++ *(.bss.__gconv_path_envvar)
++ *(.bss.__gconv_path_elem)
++ *(.bss.cache_size)
++ *(.bss.loaded)
++ *(.bss._nl_locale_file_list)
++ *(.bss.archive_stat)
++ *(.bss.headmap)
++ *(.bss.result.0)
++ *(.bss.__libc_setlocale_lock)
++ *(.bss.output_charset_cached.3)
++ *(.bss.freemem.1)
++ *(.bss.lock.0)
++ *(.bss._nl_state_lock)
++ *(.bss._nl_domain_bindings)
++ *(.bss.tree_lock)
++ *(.bss._nl_msg_cat_cntr)
++ *(.bss.maxmap)
++ *(.bss.map)
++ *(.bss.string_space_act)
++ *(.bss.lock)
++ *(.bss._sigintr)
++ *(.bss.__GI___abort_msg)
++ *(.bss.sysconf_symloop_max.0)
++ *(.bss.initial_quick)
++ *(.bss.__x86_shared_non_temporal_threshold)
++ *(.bss.__x86_memset_non_temporal_threshold)
++ *(.bss.__x86_rep_movsb_stop_threshold)
++ *(.bss.__environ)
++ *(.bss.__libc_initial)
++ *(.bss.__libc_single_threaded)
++ *(.bss.__GI___default_pthread_attr)
++ *(.bss.__GI___pthread_force_elision)
++ *(.bss.__libc_argv)
++ *(.bss.__exit_funcs_lock)
++ *(.bss.__exit_funcs_done)
++ *(.bss.initial)
++ *(.bss.__new_exitfn_called)
++ *(.bss.__environ_counter)
++ *(.bss.archloaded)
++ *(.bss.__malloc_initialized)
++ *(.bss.global_max_fast)
++ *(.bss.__always_fail_morecore)
++ *(.bss.__curbrk)
++ *(.bss.perturb_byte)
++ *(.bss.tcache_key)
++ *(.bss.archmapped)
++ *(.bss.locale_alias_path.1)
++ *(.bss.nmap)
++ *(.bss.stdio_needs_locking)
++ *(.bss.list_all_lock)
++ *(.bss.run_fp)
++ *(.bss.once)
++ *(.bss.__fork_generation)
++ *(.bss.gconv_cache)
++ *(.bss.state)
++ *(.bss._IO_stdfile_2_lock)
++ *(.bss._IO_stdfile_1_lock)
++ *(.bss.__printf_function_table)
++ *(.bss.__printf_modifier_table)
++ *(.bss.__printf_va_arg_table)
++ *(.bss.root)
++ *(.bss._nl_loaded_domains)
++ *(.bss.__exit_lock)
++ *(.bss.atfork_lock)
++ *(.bss.fork_handlers)
++ *(.bss._IO_stdfile_0_lock)
++}
+diff --git a/support/startup/faults/phase.py b/support/startup/faults/phase.py
+new file mode 100644
+index 0000000..1e9ac00
+--- /dev/null
++++ b/support/startup/faults/phase.py
+@@ -0,0 +1,19 @@
++import os,random,struct,sys,csv
++bins=sys.argv[1:]
++rng=random.Random(87)
++out=csv.writer(sys.stdout)
++out.writerow(['round','binary','entry_us','total_us','remaining_us','entry_minor','total_minor','user','sys','entry_user','entry_sys'])
++for i in range(int(os.getenv('N','501'))):
++ for b in rng.sample(bins,len(bins)):
++  env=dict(LANG=os.getenv('LOCALE','C.UTF-8'),HOME='/tmp',PATH='/bin:/usr/bin',SHELL='/bin/bash',TERM='dumb')
++  env.update({f'V{n}':'x'*48 for n in range(25)})
++  r,w=os.pipe()
++  pid=os.posix_spawn(b,['bash','-c',':'],env,file_actions=[(os.POSIX_SPAWN_DUP2,w,1)])
++  os.close(w)
++  start,f,u,s=struct.unpack('qqqq',os.read(r,32))
++  os.close(r)
++  _,status,ru=os.wait4(pid,0)
++  assert status==0
++  user,sysus=[round(x*1e6) for x in (ru.ru_utime,ru.ru_stime)]
++  total=user+sysus
++  out.writerow([i,b,start/1000,total,total-start/1000,f,ru.ru_minflt,user,sysus,u,s])
+diff --git a/support/startup/faults/replay.c b/support/startup/faults/replay.c
+new file mode 100644
+index 0000000..654ccfd
+--- /dev/null
++++ b/support/startup/faults/replay.c
+@@ -0,0 +1,44 @@
++#define _GNU_SOURCE
++#include <sys/mman.h>
++#include <sys/resource.h>
++#include <time.h>
++#include <fcntl.h>
++#include <unistd.h>
++#include <assert.h>
++#include <stdio.h>
++#include <stdlib.h>
++static long ns(void){
++ struct timespec t;
++ assert(clock_gettime(CLOCK_PROCESS_CPUTIME_ID,&t)==0);
++ return t.tv_sec*1000000000L+t.tv_nsec;
++}
++int main(int argc,char **argv){
++ assert(sysconf(_SC_PAGESIZE)==4096);
++ printf("round,file,populate,ns,minor,resident\n");
++ for(int r=0;r<501;r++)for(int j=1;j<argc;j++){
++  int i=1+(j+r-1)%(argc-1);
++  int fd=open(argv[i],O_RDONLY);
++  assert(fd>=0);
++  for(int k=0;k<2;k++){
++   int hint=(r+k)%2;
++   struct rusage a,b;
++   volatile unsigned char *p=mmap(NULL,40*4096,PROT_READ|PROT_EXEC,MAP_PRIVATE,fd,4096);
++   assert(p!=MAP_FAILED);
++   getrusage(RUSAGE_SELF,&a);
++   long t=ns();
++   if(hint)assert(madvise((void*)p,40*4096,MADV_POPULATE_READ)==0);
++   for(int n=1;n<=39;n++)if(n!=13 && n!=25)(void)p[(n-1)*4096];
++   t=ns()-t;
++   getrusage(RUSAGE_SELF,&b);
++   unsigned long long bits[40];
++   int m=open("/proc/self/pagemap",O_RDONLY);
++   assert(pread(m,bits,sizeof bits,((unsigned long)p/4096)*8)==sizeof bits);
++   close(m);
++   int count=0;
++   for(int n=0;n<40;n++)count+=bits[n]>>63;
++   printf("%d,%s,%d,%ld,%ld,%d\n",r,argv[i],hint,t,b.ru_minflt-a.ru_minflt,count);
++   munmap((void*)p,40*4096);
++  }
++  close(fd);
++ }
++}
+diff --git a/support/startup/faults/report.py b/support/startup/faults/report.py
+new file mode 100644
+index 0000000..61db120
+--- /dev/null
++++ b/support/startup/faults/report.py
+@@ -0,0 +1,13 @@
++import csv,sys,statistics as st,random
++rng=random.Random(17)
++for f in sys.argv[1:]:
++ rows={}
++ for r in csv.DictReader(open(f)):
++    rows.setdefault(r['binary'],[]).append([float(v) for k,v in r.items() if k not in ('round','binary')])
++ ref=rows[__import__('os').getenv('REF','system-entry')]
++ print(f)
++ for b,rs in rows.items():
++    assert len(rs)==len(ref)
++    diff=[a[0]-r[0] for a,r in zip(ref,rs)]
++    limits=sorted(st.median(rng.choices(diff,k=len(diff))) for _ in range(1000))
++    print(b,*[round(st.median(c),1) for c in zip(*rs)],'entry saved',*[round(x,2) for x in [st.median(diff),limits[25],limits[974]]])
+diff --git a/support/startup/faults/sample.py b/support/startup/faults/sample.py
+new file mode 100644
+index 0000000..c964074
+--- /dev/null
++++ b/support/startup/faults/sample.py
+@@ -0,0 +1,27 @@
++from pathlib import Path
++from collections import Counter
++import csv,sys,struct,subprocess as sp,statistics as st
++env=dict(LANG='C.UTF-8',HOME='/tmp',PATH='/bin:/usr/bin',SHELL='/bin/bash',TERM='dumb')
++env.update({f'V{n}':'x'*48 for n in range(25)})
++for k in sys.argv[1:]:
++ totals=[]
++ for j in range(17):
++    p=sp.Popen(['bash','-c',':','pause'],executable='./'+k+'-entry',env=env,stdin=-1,stdout=-1)
++    ns,minor,_,_=struct.unpack('qqqq',p.stdout.read(32))
++    tally=Counter()
++    with open(f'/proc/{p.pid}/pagemap','rb') as m:
++        for l in open(f'/proc/{p.pid}/maps'):
++            a,perm,off,_,_,*paths=l.split()
++            start,end=(int(x,16)//4096 for x in a.split('-'))
++            if start>1<<40:continue
++            m.seek(8*start)
++            hit=[i+int(off,16)//4096 for i,(x,) in enumerate(struct.iter_unpack('Q',m.read(8*(end-start)))) if x>>63]
++            name=paths[0] if paths else 'anon'
++            group='libc' if name.endswith('libc.so.6') else 'ld' if name.endswith(('ld.so','ld-linux-x86-64.so.2')) else 'bash' if name.endswith('-entry') else 'other'
++            if j==0 and group!='other':
++                print(k,name,perm,len(hit),','.join(f'{x}-{y}' for x,y in zip([e for e in hit if e-1 not in hit],[e for e in hit if e+1 not in hit])))
++            tally[group]+=len(hit)
++    p.communicate(b'y')
++    assert p.returncode==0
++    totals.append([minor,sum(tally.values()),*[tally[g] for g in ['bash','libc','ld','other']]])
++ print('MEDIAN',k,*map(st.median,zip(*totals)))
+diff --git a/support/startup/faults/start b/support/startup/faults/start
+new file mode 100644
+index 0000000..7244372
+--- /dev/null
++++ b/support/startup/faults/start
+@@ -0,0 +1,13 @@
++#!/bin/bash
++# Fresh private work directory only. No installation.
++set -eu
++test -f glibc-2.41/configure
++if ! test -d glibc-2.41/manual; then
++ mkdir glibc-2.41/manual
++ printf 'subdir := manual\ninclude ../Rules\n' >glibc-2.41/manual/Makefile
++fi
++mkdir build
++(cd build
++ ../glibc-2.41/configure --prefix=/usr --libdir=/usr/lib/x86_64-linux-gnu --disable-werror --disable-profile CFLAGS="-O2 -g0 -ffunction-sections -fdata-sections" >config.out 2>&1
++ echo 'complocaledir = /usr/lib/locale' >configparms
++ make -j"${JOBS:-9}" lib >log 2>&1)
+diff --git a/support/startup/faults/summarize.py b/support/startup/faults/summarize.py
+new file mode 100644
+index 0000000..846621d
+--- /dev/null
++++ b/support/startup/faults/summarize.py
+@@ -0,0 +1,10 @@
++import csv,sys,statistics as st
++for f in sys.argv[1:]:
++    data={}
++    with open(f) as stream:
++        rows=csv.reader(stream)
++        print(*next(rows)[1:])
++        for r in rows:
++            data.setdefault(tuple(r[1:3]),[]).append(list(map(float,r[3:])))
++    for k,v in sorted(data.items()):
++        print(*k,*[round(st.median(col),2) for col in zip(*v)])
+diff --git a/support/startup/faults/tweak.py b/support/startup/faults/tweak.py
+new file mode 100644
+index 0000000..c5a0a12
+--- /dev/null
++++ b/support/startup/faults/tweak.py
+@@ -0,0 +1,39 @@
++from pathlib import Path
++import shlex,subprocess as sp,sys
++d=Path.cwd()
++src=d/'glibc-2.41/elf'
++log=(d/'build/log').read_text().replace(chr(92)+chr(10),' ').expandtabs().splitlines()
++def command(obj):
++    x=[s for s in log if s.startswith('gcc ') and ' -o '+str(d/'build/elf'/obj)+' ' in s]
++    assert len(x)==1,(obj,len(x))
++    return shlex.split(x[0])
++def relink(name,custom=False,small=False,order=False):
++    out=d/name
++    out.mkdir(exist_ok=True)
++    replaced={}
++    def run(obj,cmd):
++        p=str(d/'build/elf'/obj)
++        q=str(out/obj)
++        cmd=[replaced.get(x,x) for x in cmd]
++        cmd[cmd.index('-o')+1]=q
++        if '-MF' in cmd:cmd[cmd.index('-MF')+1]=q+'.dt'
++        sp.run(cmd,cwd=src,check=True)
++        replaced[p]=q
++    allobjs=command('dl-allobjs.os')
++    for obj in allobjs[allobjs.index('-o')+2:]:
++        if not obj.endswith('.os'):continue
++        obj=Path(obj).name
++        if obj in ('dl-get-cpu-features.os','dl-profile.os'):continue
++        if not small and (obj!='dl-load.os' or not custom):continue
++        cmd=command(obj)
++        if custom and obj=='dl-load.os':cmd[cmd.index('dl-load.c')]=str(d/'prefetch.c')
++        if small and '-O2' in cmd:cmd[cmd.index('-O2')]='-Os'
++        run(obj,cmd)
++    run('dl-allobjs.os',allobjs)
++    run('librtld.os',command('librtld.os'))
++    cmd=command('ld.so.new')
++    if order:cmd+=['-Wl,--section-ordering-file='+str(d/'lab/trace/diverse/ld.so.ld')]
++    run('ld.so.new',cmd)
++    (out/'ld.so.new').replace(out/'ld.so')
++for name in sys.argv[1:]:
++    relink(name,'pop' in name,'small' in name,'sort' in name)
+-- 
+2.56.1
+
