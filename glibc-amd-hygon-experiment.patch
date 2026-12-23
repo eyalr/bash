@@ -1,0 +1,338 @@
+From 596dfde8e205d89ce6ffd13a27a6624d8105603f Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Tue, 22 Dec 2026 22:03:33 -0800
+Subject: [PATCH] x86: Experiment with shared AMD and Hygon cache discovery
+
+Reuse one cache-property decoder and fall back to a single read of
+each legacy cache leaf on demand.  Keep per-vendor L3 accounting and
+the Hygon level 4 default.  Reuse the L3 descriptor in the legacy path
+when available.  Research only, pending native validation on Hygon.
+---
+ sysdeps/x86/dl-cacheinfo.h | 252 ++++---------------------------------
+ 1 file changed, 26 insertions(+), 226 deletions(-)
+
+diff --git a/sysdeps/x86/dl-cacheinfo.h b/sysdeps/x86/dl-cacheinfo.h
+index 49143bb..823a2bb 100644
+--- a/sysdeps/x86/dl-cacheinfo.h
++++ b/sysdeps/x86/dl-cacheinfo.h
+@@ -338,10 +338,12 @@ struct amd_cache_info
+ {
+   unsigned int max_cpuid;
+   struct cpuid_registers cache[4];
++  struct cpuid_registers legacy[2];
++  unsigned int valid;
+ };
+ 
+ static long int __attribute__ ((noinline))
+-handle_amd (const struct amd_cache_info *info, int name)
++handle_amd (struct amd_cache_info *info, int name)
+ {
+   unsigned int eax, ebx, ecx, edx;
+   unsigned int max_cpuid = info->max_cpuid;
+@@ -401,7 +403,15 @@ handle_amd (const struct amd_cache_info *info, int name)
+   if (max_cpuid < fn)
+     return 0;
+ 
+-  __cpuid (fn, eax, ebx, ecx, edx);
++  unsigned int index = fn - 0x80000005;
++  struct cpuid_registers *r = &info->legacy[index];
++  if ((info->valid & (1u << index)) == 0)
++    {
++      __cpuid (fn, r->eax, r->ebx, r->ecx, r->edx);
++      info->valid |= 1u << index;
++    }
++  ecx = r->ecx;
++  edx = r->edx;
+ 
+   if (name < _SC_LEVEL1_DCACHE_SIZE)
+     {
+@@ -495,11 +505,15 @@ handle_amd (const struct amd_cache_info *info, int name)
+           l3_cache_per_thread = total_l3_cache/threads;
+ 
+         /* Get shared cache per ccx for Zen architectures.  */
+-        if (cpu_features->basic.family >= 0x17)
++        if (cpu_features->basic.kind == arch_kind_hygon
++            || cpu_features->basic.family >= 0x17)
+           {
+             long int l3_cache_per_ccx = 0;
+             /* Get number of threads share the L3 cache in CCX.  */
+-            __cpuid_count (0x8000001D, 0x3, eax, ebx, ecx, edx);
++            if (max_cpuid >= 0x8000001D)
++              eax = info->cache[3].eax;
++            else
++              __cpuid_count (0x8000001D, 0x3, eax, ebx, ecx, edx);
+             unsigned int threads_per_ccx = ((eax >> 14) & 0xfff) + 1;
+             l3_cache_per_ccx = l3_cache_per_thread * threads_per_ccx;
+             return l3_cache_per_ccx;
+@@ -598,205 +612,6 @@ handle_zhaoxin (int name)
+   return 0;
+ }
+ 
+-static long int __attribute__ ((noinline))
+-handle_hygon (int name)
+-{
+-  unsigned int eax;
+-  unsigned int ebx;
+-  unsigned int ecx;
+-  unsigned int edx;
+-  unsigned int max_cpuid = 0;
+-
+-  /* No level 4 cache (yet).  */
+-  if (name > _SC_LEVEL3_CACHE_LINESIZE)
+-    return 0;
+-
+-  __cpuid (0x80000000, max_cpuid, ebx, ecx, edx);
+-
+-  if (max_cpuid >= 0x8000001D)
+-    /* Use __cpuid__ '0x8000_001D' to compute cache details.  */
+-    {
+-      unsigned int count = 0x1;
+-
+-      if (name >= _SC_LEVEL3_CACHE_SIZE)
+-        count = 0x3;
+-      else if (name >= _SC_LEVEL2_CACHE_SIZE)
+-        count = 0x2;
+-      else if (name >= _SC_LEVEL1_DCACHE_SIZE)
+-        count = 0x0;
+-
+-      __cpuid_count (0x8000001D, count, eax, ebx, ecx, edx);
+-
+-      if (ecx != 0)
+-        {
+-          switch (name)
+-            {
+-            case _SC_LEVEL1_ICACHE_ASSOC:
+-            case _SC_LEVEL1_DCACHE_ASSOC:
+-            case _SC_LEVEL2_CACHE_ASSOC:
+-            case _SC_LEVEL3_CACHE_ASSOC:
+-              return ((ebx >> 22) & 0x3ff) + 1;
+-            case _SC_LEVEL1_ICACHE_LINESIZE:
+-            case _SC_LEVEL1_DCACHE_LINESIZE:
+-            case _SC_LEVEL2_CACHE_LINESIZE:
+-            case _SC_LEVEL3_CACHE_LINESIZE:
+-              return (ebx & 0xfff) + 1;
+-            case _SC_LEVEL1_ICACHE_SIZE:
+-            case _SC_LEVEL1_DCACHE_SIZE:
+-            case _SC_LEVEL2_CACHE_SIZE:
+-            case _SC_LEVEL3_CACHE_SIZE:
+-              return (((ebx >> 22) & 0x3ff) + 1) * ((ebx & 0xfff) + 1) * (ecx + 1);
+-            default:
+-              __builtin_unreachable ();
+-            }
+-          return -1;
+-       }
+-    }
+-
+-  /* Legacy cache computation for some hypervisors that
+-     accidentally configure __cpuid__ '0x8000_001D' to Zero.  */
+-
+-  unsigned int fn = 0x80000005 + (name >= _SC_LEVEL2_CACHE_SIZE);
+-
+-  if (max_cpuid < fn)
+-    return 0;
+-
+-  __cpuid (fn, eax, ebx, ecx, edx);
+-
+-  if (name < _SC_LEVEL1_DCACHE_SIZE)
+-    {
+-      name += _SC_LEVEL1_DCACHE_SIZE - _SC_LEVEL1_ICACHE_SIZE;
+-      ecx = edx;
+-    }
+-
+-  switch (name)
+-    {
+-      case _SC_LEVEL1_DCACHE_SIZE:
+-        return (ecx >> 14) & 0x3fc00;
+-
+-      case _SC_LEVEL1_DCACHE_ASSOC:
+-        ecx >>= 16;
+-        if ((ecx & 0xff) == 0xff)
+-        {
+-          /* Fully associative.  */
+-          return (ecx << 2) & 0x3fc00;
+-        }
+-        return ecx & 0xff;
+-
+-      case _SC_LEVEL1_DCACHE_LINESIZE:
+-        return ecx & 0xff;
+-
+-      case _SC_LEVEL2_CACHE_SIZE:
+-        return (ecx & 0xf000) == 0 ? 0 : (ecx >> 6) & 0x3fffc00;
+-
+-      case _SC_LEVEL2_CACHE_ASSOC:
+-        switch ((ecx >> 12) & 0xf)
+-          {
+-            case 0:
+-            case 1:
+-            case 2:
+-            case 4:
+-              return (ecx >> 12) & 0xf;
+-            case 6:
+-              return 8;
+-            case 8:
+-              return 16;
+-            case 10:
+-              return 32;
+-            case 11:
+-              return 48;
+-            case 12:
+-              return 64;
+-            case 13:
+-              return 96;
+-            case 14:
+-              return 128;
+-            case 15:
+-              return ((ecx >> 6) & 0x3fffc00) / (ecx & 0xff);
+-            default:
+-              return 0;
+-          }
+-
+-      case _SC_LEVEL2_CACHE_LINESIZE:
+-        return (ecx & 0xf000) == 0 ? 0 : ecx & 0xff;
+-
+-      case _SC_LEVEL3_CACHE_SIZE:
+-        {
+-        long int total_l3_cache = 0, l3_cache_per_thread = 0;
+-        unsigned int threads = 0;
+-
+-        if ((edx & 0xf000) == 0)
+-          return 0;
+-
+-        total_l3_cache = (edx & 0x3ffc0000) << 1;
+-
+-        /* Figure out the number of logical threads that share L3.  */
+-        if (max_cpuid >= 0x80000008)
+-          {
+-            /* Get width of APIC ID.  */
+-            __cpuid (0x80000008, eax, ebx, ecx, edx);
+-            threads = (ecx & 0xff) + 1;
+-          }
+-
+-        if (threads == 0)
+-          {
+-            /* If APIC ID width is not available, use logical
+-            processor count.  */
+-            __cpuid (0x00000001, eax, ebx, ecx, edx);
+-            if ((edx & (1 << 28)) != 0)
+-              threads = (ebx >> 16) & 0xff;
+-          }
+-
+-        /* Cap usage of highest cache level to the number of
+-           supported threads.  */
+-        if (threads > 0)
+-          l3_cache_per_thread = total_l3_cache/threads;
+-
+-        /* Get shared cache per ccx.  */
+-            /* Get number of threads share the L3 cache in CCX.  */
+-            __cpuid_count (0x8000001D, 0x3, eax, ebx, ecx, edx);
+-            unsigned int threads_per_ccx = ((eax >> 14) & 0xfff) + 1;
+-            long int l3_cache_per_ccx = l3_cache_per_thread * threads_per_ccx;
+-            return l3_cache_per_ccx;
+-      }
+-
+-    case _SC_LEVEL3_CACHE_ASSOC:
+-      switch ((edx >> 12) & 0xf)
+-      {
+-        case 0:
+-        case 1:
+-        case 2:
+-        case 4:
+-          return (edx >> 12) & 0xf;
+-        case 6:
+-          return 8;
+-        case 8:
+-          return 16;
+-        case 10:
+-          return 32;
+-        case 11:
+-          return 48;
+-        case 12:
+-          return 64;
+-        case 13:
+-          return 96;
+-        case 14:
+-          return 128;
+-        case 15:
+-          return ((edx & 0x3ffc0000) << 1) / (edx & 0xff);
+-        default:
+-          return 0;
+-      }
+-
+-    case _SC_LEVEL3_CACHE_LINESIZE:
+-      return (edx & 0xf000) == 0 ? 0 : edx & 0xff;
+-
+-    default:
+-      __builtin_unreachable ();
+-    }
+-  return -1;
+-}
+-
+ static void
+ get_common_cache_info (long int *shared_ptr, long int * shared_per_thread_ptr, unsigned int *threads_ptr,
+                 long int core, struct intel_cpuid_cache *cache)
+@@ -1098,13 +913,15 @@ dl_init_cacheinfo (struct cpu_features *cpu_features, unsigned int max_extended)
+       get_common_cache_info (&shared, &shared_per_thread, &threads,
+ 			     level2_cache_size, NULL);
+     }
+-  else if (cpu_features->basic.kind == arch_kind_amd)
++  else if (cpu_features->basic.kind == arch_kind_amd
++	   || cpu_features->basic.kind == arch_kind_hygon)
+     {
+       /* Size, associativity and line size use the same cache descriptor.
+          Read each subleaf once, especially since CPUID can be expensive
+          under virtualization.  Keep the legacy fallback per subleaf.  */
+       struct amd_cache_info info;
+       info.max_cpuid = max_extended;
++      info.valid = 0;
+       if (info.max_cpuid >= 0x8000001D)
+         for (unsigned int i = 0; i < 4; ++i)
+           {
+@@ -1126,14 +943,16 @@ dl_init_cacheinfo (struct cpu_features *cpu_features, unsigned int max_extended)
+       level3_cache_size = shared;
+       level3_cache_assoc = handle_amd (&info, _SC_LEVEL3_CACHE_ASSOC);
+       level3_cache_linesize = handle_amd (&info, _SC_LEVEL3_CACHE_LINESIZE);
+-      level4_cache_size = handle_amd (&info, _SC_LEVEL4_CACHE_SIZE);
++      if (cpu_features->basic.kind == arch_kind_amd)
++        level4_cache_size = handle_amd (&info, _SC_LEVEL4_CACHE_SIZE);
+ 
+-      if (shared <= 0)
++      if (cpu_features->basic.kind == arch_kind_amd && shared <= 0)
+         {
+            /* No shared L3 cache.  All we have is the L2 cache.  */
+            shared = level2_cache_size;
+         }
+-      else if (cpu_features->basic.family < 0x17)
++      else if (cpu_features->basic.kind == arch_kind_amd
++               && cpu_features->basic.family < 0x17)
+         {
+            /* Account for exclusive L2 and L3 caches.  */
+            shared += level2_cache_size;
+@@ -1141,25 +960,6 @@ dl_init_cacheinfo (struct cpu_features *cpu_features, unsigned int max_extended)
+ 
+       shared_per_thread = shared;
+     }
+-  else if (cpu_features->basic.kind == arch_kind_hygon)
+-    {
+-      data = handle_hygon (_SC_LEVEL1_DCACHE_SIZE);
+-      shared = handle_hygon (_SC_LEVEL3_CACHE_SIZE);
+-      shared_per_thread = shared;
+-
+-      level1_icache_size = handle_hygon (_SC_LEVEL1_ICACHE_SIZE);
+-      level1_icache_linesize = handle_hygon (_SC_LEVEL1_ICACHE_LINESIZE);
+-      level1_dcache_size = data;
+-      level1_dcache_assoc = handle_hygon (_SC_LEVEL1_DCACHE_ASSOC);
+-      level1_dcache_linesize = handle_hygon (_SC_LEVEL1_DCACHE_LINESIZE);
+-      level2_cache_size = handle_hygon (_SC_LEVEL2_CACHE_SIZE);;
+-      level2_cache_assoc = handle_hygon (_SC_LEVEL2_CACHE_ASSOC);
+-      level2_cache_linesize = handle_hygon (_SC_LEVEL2_CACHE_LINESIZE);
+-      level3_cache_size = shared;
+-      level3_cache_assoc = handle_hygon (_SC_LEVEL3_CACHE_ASSOC);
+-      level3_cache_linesize = handle_hygon (_SC_LEVEL3_CACHE_LINESIZE);
+-    }
+-
+   cpu_features->level1_icache_size = level1_icache_size;
+   cpu_features->level1_icache_linesize = level1_icache_linesize;
+   cpu_features->level1_dcache_size = level1_dcache_size;
+-- 
+2.56.1
+
