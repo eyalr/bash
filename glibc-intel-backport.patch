@@ -1,0 +1,225 @@
+From e1400888809aea16cc9683b0f74841d035dea57b Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Tue, 22 Dec 2026 21:52:32 -0800
+Subject: [PATCH] x86: Reuse Intel cache queries on pre-2.44 sources
+
+Experimental backport only. Current upstream has its own cache for
+CPUID leaves 2 and 4. Retain the order of the descriptor search and
+fall back to direct CPUID beyond five subleaves.
+---
+ sysdeps/x86/dl-cacheinfo.h | 96 ++++++++++++++++++++++++++------------
+ 1 file changed, 66 insertions(+), 30 deletions(-)
+
+diff --git a/sysdeps/x86/dl-cacheinfo.h b/sysdeps/x86/dl-cacheinfo.h
+index 184e0a8..cdca6aa 100644
+--- a/sysdeps/x86/dl-cacheinfo.h
++++ b/sysdeps/x86/dl-cacheinfo.h
+@@ -26,6 +26,8 @@
+ #include <bits/stdlib-bsearch.h>
+ #undef bsearch
+ 
++#include <array_length.h>
++
+ static const struct intel_02_cache_info
+ {
+   unsigned char idx;
+@@ -124,11 +126,35 @@ intel_02_known_compare (const void *p1, const void *p2)
+ }
+ 
+ 
++/* Cache the common leaf 4 prefix for this initialization only.  Larger
++   enumerations continue to use CPUID directly.  */
++struct intel_cache_info
++{
++  struct cpuid_registers leaf2;
++  struct cpuid_registers leaf4[5];
++  unsigned int count;
++};
++
++static inline struct cpuid_registers
++intel_cache_leaf (struct intel_cache_info *info, unsigned int index)
++{
++  struct cpuid_registers r;
++  if (info != NULL && index < info->count)
++    return info->leaf4[index];
++
++  __cpuid_count (4, index, r.eax, r.ebx, r.ecx, r.edx);
++  if (info != NULL && index == info->count
++      && index < array_length (info->leaf4))
++    info->leaf4[info->count++] = r;
++  return r;
++}
++
+ static long int
+ __attribute__ ((noinline))
+ intel_check_word (int name, unsigned int value, bool *has_level_2,
+ 		  bool *no_level_2_or_3,
+-		  const struct cpu_features *cpu_features)
++		  const struct cpu_features *cpu_features,
++		  struct intel_cache_info *info)
+ {
+   if ((value & 0x80000000) != 0)
+     /* The register value is reserved.  */
+@@ -157,12 +183,14 @@ intel_check_word (int name, unsigned int value, bool *has_level_2,
+ 	  unsigned int eax;
+ 	  unsigned int ebx;
+ 	  unsigned int ecx;
+-	  unsigned int edx;
+ 
+ 	  unsigned int round = 0;
+ 	  while (1)
+ 	    {
+-	      __cpuid_count (4, round, eax, ebx, ecx, edx);
++	      struct cpuid_registers r = intel_cache_leaf (info, round);
++	      eax = r.eax;
++	      ebx = r.ebx;
++	      ecx = r.ecx;
+ 
+ 	      enum { null = 0, data = 1, inst = 2, uni = 3 } type = eax & 0x1f;
+ 	      if (type == null)
+@@ -258,7 +286,8 @@ intel_check_word (int name, unsigned int value, bool *has_level_2,
+ 
+ 
+ static long int __attribute__ ((noinline))
+-handle_intel (int name, const struct cpu_features *cpu_features)
++handle_intel (int name, const struct cpu_features *cpu_features,
++	      struct intel_cache_info *info)
+ {
+   unsigned int maxidx = cpu_features->basic.max_cpuid;
+ 
+@@ -271,39 +300,38 @@ handle_intel (int name, const struct cpu_features *cpu_features)
+   long int result = 0;
+   bool no_level_2_or_3 = false;
+   bool has_level_2 = false;
+-  unsigned int eax;
+-  unsigned int ebx;
+-  unsigned int ecx;
+-  unsigned int edx;
+-  __cpuid (2, eax, ebx, ecx, edx);
++  unsigned int eax = info->leaf2.eax;
++  unsigned int ebx = info->leaf2.ebx;
++  unsigned int ecx = info->leaf2.ecx;
++  unsigned int edx = info->leaf2.edx;
+ 
+   /* The low byte of EAX of CPUID leaf 2 should always return 1 and it
+      should be ignored.  If it isn't 1, use CPUID leaf 4 instead.  */
+   if ((eax & 0xff) != 1)
+     return intel_check_word (name, 0xff, &has_level_2, &no_level_2_or_3,
+-			     cpu_features);
++			     cpu_features, info);
+   else
+     {
+       eax &= 0xffffff00;
+ 
+       /* Process the individual registers' value.  */
+       result = intel_check_word (name, eax, &has_level_2,
+-				 &no_level_2_or_3, cpu_features);
++				 &no_level_2_or_3, cpu_features, info);
+       if (result != 0)
+ 	return result;
+ 
+       result = intel_check_word (name, ebx, &has_level_2,
+-				 &no_level_2_or_3, cpu_features);
++				 &no_level_2_or_3, cpu_features, info);
+       if (result != 0)
+ 	return result;
+ 
+       result = intel_check_word (name, ecx, &has_level_2,
+-				 &no_level_2_or_3, cpu_features);
++				 &no_level_2_or_3, cpu_features, info);
+       if (result != 0)
+ 	return result;
+ 
+       result = intel_check_word (name, edx, &has_level_2,
+-				 &no_level_2_or_3, cpu_features);
++				 &no_level_2_or_3, cpu_features, info);
+       if (result != 0)
+ 	return result;
+     }
+@@ -622,7 +650,7 @@ handle_hygon (int name)
+ 
+ static void
+ get_common_cache_info (long int *shared_ptr, long int * shared_per_thread_ptr, unsigned int *threads_ptr,
+-                long int core)
++                long int core, struct intel_cache_info *info)
+ {
+   unsigned int eax;
+   unsigned int ebx;
+@@ -680,7 +708,9 @@ get_common_cache_info (long int *shared_ptr, long int * shared_per_thread_ptr, u
+           int check = 0x1 | (threads_l3 == 0) << 1;
+           do
+             {
+-              __cpuid_count (4, i++, eax, ebx, ecx, edx);
++              struct cpuid_registers r = intel_cache_leaf (info, i++);
++              eax = r.eax;
++              edx = r.edx;
+ 
+               /* There seems to be a bug in at least some Pentium Ds
+                  which sometimes fail to iterate all cache parameters.
+@@ -860,35 +890,41 @@ dl_init_cacheinfo (struct cpu_features *cpu_features)
+ 
+   if (cpu_features->basic.kind == arch_kind_intel)
+     {
+-      data = handle_intel (_SC_LEVEL1_DCACHE_SIZE, cpu_features);
+-      shared = handle_intel (_SC_LEVEL3_CACHE_SIZE, cpu_features);
++      struct intel_cache_info info;
++      info.count = 0;
++      if (cpu_features->basic.max_cpuid >= 2)
++	__cpuid (2, info.leaf2.eax, info.leaf2.ebx,
++		 info.leaf2.ecx, info.leaf2.edx);
++
++      data = handle_intel (_SC_LEVEL1_DCACHE_SIZE, cpu_features, &info);
++      shared = handle_intel (_SC_LEVEL3_CACHE_SIZE, cpu_features, &info);
+       shared_per_thread = shared;
+ 
+       level1_icache_size
+-	= handle_intel (_SC_LEVEL1_ICACHE_SIZE, cpu_features);
++	= handle_intel (_SC_LEVEL1_ICACHE_SIZE, cpu_features, &info);
+       level1_icache_linesize
+-	= handle_intel (_SC_LEVEL1_ICACHE_LINESIZE, cpu_features);
++	= handle_intel (_SC_LEVEL1_ICACHE_LINESIZE, cpu_features, &info);
+       level1_dcache_size = data;
+       level1_dcache_assoc
+-	= handle_intel (_SC_LEVEL1_DCACHE_ASSOC, cpu_features);
++	= handle_intel (_SC_LEVEL1_DCACHE_ASSOC, cpu_features, &info);
+       level1_dcache_linesize
+-	= handle_intel (_SC_LEVEL1_DCACHE_LINESIZE, cpu_features);
++	= handle_intel (_SC_LEVEL1_DCACHE_LINESIZE, cpu_features, &info);
+       level2_cache_size
+-	= handle_intel (_SC_LEVEL2_CACHE_SIZE, cpu_features);
++	= handle_intel (_SC_LEVEL2_CACHE_SIZE, cpu_features, &info);
+       level2_cache_assoc
+-	= handle_intel (_SC_LEVEL2_CACHE_ASSOC, cpu_features);
++	= handle_intel (_SC_LEVEL2_CACHE_ASSOC, cpu_features, &info);
+       level2_cache_linesize
+-	= handle_intel (_SC_LEVEL2_CACHE_LINESIZE, cpu_features);
++	= handle_intel (_SC_LEVEL2_CACHE_LINESIZE, cpu_features, &info);
+       level3_cache_size = shared;
+       level3_cache_assoc
+-	= handle_intel (_SC_LEVEL3_CACHE_ASSOC, cpu_features);
++	= handle_intel (_SC_LEVEL3_CACHE_ASSOC, cpu_features, &info);
+       level3_cache_linesize
+-	= handle_intel (_SC_LEVEL3_CACHE_LINESIZE, cpu_features);
++	= handle_intel (_SC_LEVEL3_CACHE_LINESIZE, cpu_features, &info);
+       level4_cache_size
+-	= handle_intel (_SC_LEVEL4_CACHE_SIZE, cpu_features);
++	= handle_intel (_SC_LEVEL4_CACHE_SIZE, cpu_features, &info);
+ 
+       get_common_cache_info (&shared, &shared_per_thread, &threads,
+-			     level2_cache_size);
++			     level2_cache_size, &info);
+     }
+   else if (cpu_features->basic.kind == arch_kind_zhaoxin)
+     {
+@@ -909,7 +945,7 @@ dl_init_cacheinfo (struct cpu_features *cpu_features)
+       level3_cache_linesize = handle_zhaoxin (_SC_LEVEL3_CACHE_LINESIZE);
+ 
+       get_common_cache_info (&shared, &shared_per_thread, &threads,
+-			     level2_cache_size);
++			     level2_cache_size, NULL);
+     }
+   else if (cpu_features->basic.kind == arch_kind_amd)
+     {
+-- 
+2.56.1
+
