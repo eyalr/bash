@@ -1,0 +1,44 @@
+From d42993038987433b4d2231ea93e40116431d2e63 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Tue, 22 Dec 2026 22:03:33 -0800
+Subject: [PATCH] x86: Skip unsupported components in compact XSAVE layout
+
+CPUID leaf 0xd subleaves 0 and 1 already describe which components
+can have state descriptors.  Consult both support masks before asking
+for sizes and alignment.  Retain the existing offset computation even
+for zero-sized components.  Do not use the enabled XCR0 mask here.
+
+On an AMD EPYC guest this avoided queries for components 3, 17, 18
+and 19.  The savings vary with processor and virtualization.
+---
+ sysdeps/x86/cpu-features.c | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/sysdeps/x86/cpu-features.c b/sysdeps/x86/cpu-features.c
+index 3ca8ae8..5dd7276 100644
+--- a/sysdeps/x86/cpu-features.c
++++ b/sysdeps/x86/cpu-features.c
+@@ -314,6 +314,11 @@ update_active (struct cpu_features *cpu_features)
+ 	  unsigned int eax, ebx, ecx, edx;
+ 
+ 	  __cpuid_count (0xd, 0, eax, ebx, ecx, edx);
++	  /* Subleaves for components absent from both the XCR0 and
++	     IA32_XSS support masks return zero.  Use supported bits,
++	     not the caller's currently enabled state.  */
++	  unsigned int supported = (eax
++	    | cpu_features->features[CPUID_INDEX_D_ECX_1].cpuid.ecx);
+ 	  if (ebx != 0)
+ 	    {
+ 	      /* NB: On AMX capable processors, ebx always includes AMX
+@@ -342,7 +347,7 @@ update_active (struct cpu_features *cpu_features)
+ 
+ 		  for (i = 2; i <= X86_XSTATE_MAX_ID; i++)
+ 		    {
+-		      if ((FULL_STATE_SAVE_MASK & (1 << i)) != 0)
++		      if ((FULL_STATE_SAVE_MASK & supported & (1u << i)) != 0)
+ 			{
+ 			  __cpuid_count (0xd, i, eax, ebx, ecx, edx);
+ 			  xstate_comp_sizes[i] = eax;
+-- 
+2.56.1
+
