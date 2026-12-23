@@ -1,0 +1,75 @@
+Experiment only, glibc 2.41 on Linux x86-64. Do not install.
+The combined optimization could not demonstrate a reliable CPU saving
+through exit. Missing-directory behavior, concurrency, file replacement,
+unusual ELF layouts and policy hooks need review before any use.
+
+--- a/elf/dl-load.c
++++ b/elf/dl-load.c
+@@ -70,6 +70,7 @@
+ 
+ #include <dl-dst.h>
+ #include <dl-load.h>
++#include <dl-hwcaps.h>
+ #include <dl-map-segments.h>
+ #include <dl-unmap-segments.h>
+ #include <dl-machine-reject-phdr.h>
+@@ -1771,6 +1772,30 @@
+ 	}
+ 
+       edp = (char *) __mempcpy (buf, this_dir->dirname, this_dir->dirnamelen);
++#ifdef SHARED
++      /* Diagnostic experiment.  Avoid separate open/stat misses below
++         an absent glibc-hwcaps directory.  Keep the generic search for
++         audit, debug, relative paths and uncertain errors.  */
++      if (ncapstr >= 3 && this_dir->status[0] == unknown
++          && this_dir->dirnamelen != 0 && buf[0] == '/'
++          && GLRO(dl_naudit) == 0 && GLRO(dl_debug_mask) == 0
++          && !__libc_enable_secure
++          && (loader == NULL
++              || !GL(dl_ns)[loader->l_ns]._ns_loaded->l_auditing))
++        {
++          struct __stat64_t64 st;
++          int saved = errno;
++          memcpy (edp, GLIBC_HWCAPS_PREFIX, sizeof GLIBC_HWCAPS_PREFIX);
++          if (__stat64_time64 (buf, &st) != 0 && errno == ENOENT)
++            for (size_t j = 0; j < ncapstr; ++j)
++              if (this_dir->status[j] == unknown
++                  && capstr[j].len >= sizeof GLIBC_HWCAPS_PREFIX - 1
++                  && memcmp (capstr[j].str, GLIBC_HWCAPS_PREFIX,
++                             sizeof GLIBC_HWCAPS_PREFIX - 1) == 0)
++                this_dir->status[j] = nonexisting;
++          errno = saved;
++        }
++#endif
+       for (cnt = 0; fd == -1 && cnt < ncapstr; ++cnt)
+ 	{
+ 	  /* Skip this directory if we know it does not exist.  */
+--- a/elf/dl-map-segments.h
++++ b/elf/dl-map-segments.h
+@@ -134,6 +134,26 @@
+ 
+   while (c < &loadcmds[nloadcmds])
+     {
++      /* Experiment on Linux x86-64. Retain a file-backed read-only
++         range already supplied by the first mapping if every preceding
++         segment ends before it and none needs zero filling.  */
++      if (type == ET_DYN && !has_holes
++          && c->prot == PROT_READ && loadcmds[0].prot == PROT_READ
++          && c->mapstart >= loadcmds[0].mapstart
++          && c->mapoff >= loadcmds[0].mapoff
++          && c->mapstart - loadcmds[0].mapstart
++             == c->mapoff - loadcmds[0].mapoff
++          && c->mapend > c->mapstart
++          && c->mapend - loadcmds[0].mapstart <= maplength)
++        {
++          const struct loadcmd *prev = loadcmds;
++          while (prev < c && prev->mapend <= c->mapstart
++                 && prev->allocend == prev->dataend)
++            ++prev;
++          if (prev == c)
++            goto postmap;
++        }
++
+       if (c->mapend > c->mapstart
+           /* Map the segment contents from the file.  */
+           && (__mmap ((void *) (l->l_addr + c->mapstart),
