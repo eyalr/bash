@@ -1,0 +1,147 @@
+From 7c60b67bb8558b8a847c4dddeb7eb2f20d6d0d8f Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Tue, 22 Dec 2026 21:00:32 -0800
+Subject: [PATCH] support: relink compact Bash with a trained executable page
+ note
+
+---
+ support/startup/elf-profile.md | 33 +++++++++++++
+ support/startup/elf-profile.py | 86 ++++++++++++++++++++++++++++++++++
+ 2 files changed, 119 insertions(+)
+ create mode 100644 support/startup/elf-profile.md
+ create mode 100644 support/startup/elf-profile.py
+
+diff --git a/support/startup/elf-profile.md b/support/startup/elf-profile.md
+new file mode 100644
+index 0000000..02fd674
+--- /dev/null
++++ b/support/startup/elf-profile.md
+@@ -0,0 +1,33 @@
++# Opt-in executable page profile for compact Bash
++
++Experimental x86-64 Linux build with 4 KiB pages. Requires the compact
++layout files from bash-startup.patch (patch 3), GNU ld.bfd with section
++ordering, a loader supporting DT_RELR, and a trusted local build log.
++No installed shell needs to change. The page profile only affects
++fault-around on a kernel with the experimental six-window patch enabled.
++
++Build the PGO tree as in README.md in a disposable checkout. With the
++working directory at the root of that build, run
++
++    python3 support/startup/elf-profile.py . seed
++
++In a test guest execute seed as /ram/train with fault-around set to one
++page. Collect executable page hits from pagemap as HOT records, followed
++by a ROW for each stopped process, and FINISHED on success. Keep each
++workload name stable across repeats. See the guest harness in the study
++archive for the exact format. Use the trainer from linux-profile-training.patch
++on your own log for this exact seed.
++
++    python3 /path/to/confidence.py training.log /ram/train 8 isolated >bits
++    python3 support/startup/elf-profile.py . profiled --trained seed bits
++
++The second link checks the executable segments against the seed. Keep the
++training log and seed together. There is no embedded fingerprint in the
++raw 64-byte payload. A mismatched profile can increase page faults. The
++script rejects pages outside the executable range. A fresh link emits a
++new GNU build ID. Keep a separate plain compact executable for comparison.
++
++These tests use Bash 5.3.0 and the existing compact order trained on 5.3.20.
++No shell source changes, static libc, modified modules or private loader
++interfaces are required. This is an experimental ELF convention and has
++no established upstream ABI.
+diff --git a/support/startup/elf-profile.py b/support/startup/elf-profile.py
+new file mode 100644
+index 0000000..1b09470
+--- /dev/null
++++ b/support/startup/elf-profile.py
+@@ -0,0 +1,86 @@
++#!/usr/bin/env python3
++# Experimental opt-in Linux profile for the Bash compact layout.
++# SPDX-License-Identifier: GPL-3.0-or-later
++"""Relink a trusted compact Bash build with a reserved or trained ELF note."""
++import argparse
++import pathlib
++import re
++import struct
++import subprocess
++import tempfile
++
++from link import link
++
++Path = pathlib.Path
++PH = struct.Struct('<IIQQQQQQ')
++HERE = Path(__file__).resolve().parent
++
++
++def inspect(image):
++    data = image.read_bytes()
++    if (data[:7] != b'\x7fELF\x02\x01\x01' or
++            struct.unpack_from('<HH', data, 16) != (3, 62) or
++            struct.unpack_from('<Q', data, 32)[0] != 64):
++        raise ValueError('expected x86-64 little-endian PIE')
++    size, count = struct.unpack_from('<HH', data, 54)
++    off = 64 + size * count
++    if size != PH.size or off + 96 > 4096:
++        raise ValueError('profile must fit on the first page')
++    headers = list(PH.iter_unpack(data[64:off]))
++    if not any(p[0] == 4 and p[2] == off and p[5] >= 96 for p in headers):
++        raise ValueError('no covering PT_NOTE')
++    code = []
++    pages = 0
++    for typ, flags, start, va, _, length, _, _ in headers:
++        if typ != 1 or not flags & 1:
++            continue
++        end = start + length
++        if end > len(data) or end > 512 * 4096 or start < off + 96:
++            raise ValueError('unsupported executable segment')
++        code.append((start, va, data[start:end]))
++        pages |= (1 << ((end + 4095) // 4096)) - (1 << (start // 4096))
++    if not pages:
++        raise ValueError('empty executable')
++    return data[off:off+96], code, pages
++
++
++def main():
++    p = argparse.ArgumentParser(description=__doc__)
++    p.add_argument('tree', help='trusted tree built with pgo.sh and GNU ld.bfd')
++    p.add_argument('output', type=Path)
++    p.add_argument('--trained', nargs=2, type=Path, metavar=('SEED', 'BITMAP'))
++    a = p.parse_args()
++    if a.output.exists() or a.output.is_symlink():
++        p.error('choose a fresh output path')
++    bits = bytes(64)
++    before = None
++    header = struct.pack('<III8sIII', 8, 76, 1, b'LNXFAPR', 12, 0, 8)
++    if a.trained:
++        seed, mask = a.trained
++        note, before, pages = inspect(seed)
++        bits = mask.read_bytes()
++        if note != header + bytes(64) or len(bits) != 64 or not any(bits):
++            p.error('need a reserved seed and a nonempty 64-byte bitmap')
++        if int.from_bytes(bits, 'little') & ~pages:
++            p.error('profile includes non-executable pages')
++    script = subprocess.check_output(['ld.bfd', '-pie', '--verbose'], text=True)
++    parts = re.split(r'^={10,}$', script, flags=re.M)
++    if len(parts) != 3 or parts[1].count('SIZEOF_HEADERS;') != 1:
++        p.error('unsupported default GNU ld script')
++    with tempfile.TemporaryDirectory(dir=a.output.parent.resolve()) as tmp:
++        asm, ld, out = [Path(tmp)/s for s in ('fa.s', 'fa.ld', 'bash')]
++        ld.write_text(parts[1].replace('SIZEOF_HEADERS;', '''SIZEOF_HEADERS;
++  .note.linux.fault_around : { KEEP(*(.note.linux.fault_around)) }
++  .note.gnu.property : { *(.note.gnu.property) }'''))
++        asm.write_text('.section .note.linux.fault_around,"a",@note\n.balign 4\n'
++                       '.byte ' + ','.join(map(str, header + bits)) +
++                       '\n.section .note.GNU-stack,"",@progbits\n')
++        link(a.tree, str(out), HERE/'compact.ld', [str(asm), '-Wl,-T,' + str(ld)])
++        note, code, _ = inspect(out)
++        if note != header + bits or (before is not None and code != before):
++            p.error('note or code layout changed, retrain')
++        a.output.hardlink_to(out)
++
++
++if __name__ == '__main__':
++    main()
+-- 
+2.56.1
+
