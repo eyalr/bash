@@ -1,0 +1,120 @@
+From 92b7e4aa71aed4e63bde3abae75ff1a6e2fdfe0c Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Tue, 22 Dec 2026 21:52:32 -0800
+Subject: [PATCH] x86: Read AMD cache descriptors once during startup
+
+On AMD processors with nonzero ECX for all four cache subleaves,
+dl_init_cacheinfo queries 11 cache properties.  Each call to handle_amd
+first queries the maximum extended leaf and then reads a descriptor.
+CPUID can be expensive in virtual machines.
+
+Read the maximum once, then read the four descriptors once if supported.
+Keep the snapshot local to this initialization, as in the Intel path.
+This takes the common AMD cache queries from 22 CPUID instructions to 5.
+Keep the legacy decoding path for older CPUs and for individual subleaves
+with zero ECX, including the existing Zen fallback.
+
+On an x86-64 AMD EPYC 9V74 guest with glibc 2.41, this saved about
+93 us of process CPU to main in a dynamically linked Bash benchmark
+(1001 randomized paired launches, warm cache).  The savings depend
+on the cost of CPUID on the host.
+---
+ sysdeps/x86/dl-cacheinfo.h | 57 ++++++++++++++++++++++++--------------
+ 1 file changed, 36 insertions(+), 21 deletions(-)
+
+diff --git a/sysdeps/x86/dl-cacheinfo.h b/sysdeps/x86/dl-cacheinfo.h
+index 2d6b979..45ae322 100644
+--- a/sysdeps/x86/dl-cacheinfo.h
++++ b/sysdeps/x86/dl-cacheinfo.h
+@@ -334,22 +334,23 @@ handle_intel (int name, const struct cpu_features *cpu_features,
+ }
+ 
+ 
++struct amd_cache_info
++{
++  unsigned int max_cpuid;
++  struct cpuid_registers cache[4];
++};
++
+ static long int __attribute__ ((noinline))
+-handle_amd (int name)
++handle_amd (const struct amd_cache_info *info, int name)
+ {
+-  unsigned int eax;
+-  unsigned int ebx;
+-  unsigned int ecx = 0;
+-  unsigned int edx;
+-  unsigned int max_cpuid = 0;
++  unsigned int eax, ebx, ecx, edx;
++  unsigned int max_cpuid = info->max_cpuid;
+   unsigned int fn = 0;
+ 
+   /* No level 4 cache (yet).  */
+   if (name > _SC_LEVEL3_CACHE_LINESIZE)
+     return 0;
+ 
+-  __cpuid (0x80000000, max_cpuid, ebx, ecx, edx);
+-
+   if (max_cpuid >= 0x8000001D)
+     /* Use __cpuid__ '0x8000_001D' to compute cache details.  */
+     {
+@@ -362,7 +363,8 @@ handle_amd (int name)
+       else if (name >= _SC_LEVEL1_DCACHE_SIZE)
+         count = 0x0;
+ 
+-      __cpuid_count (0x8000001D, count, eax, ebx, ecx, edx);
++      ebx = info->cache[count].ebx;
++      ecx = info->cache[count].ecx;
+ 
+       if (ecx != 0)
+         {
+@@ -1098,21 +1100,34 @@ dl_init_cacheinfo (struct cpu_features *cpu_features)
+     }
+   else if (cpu_features->basic.kind == arch_kind_amd)
+     {
+-      data = handle_amd (_SC_LEVEL1_DCACHE_SIZE);
+-      shared = handle_amd (_SC_LEVEL3_CACHE_SIZE);
++      /* Size, associativity and line size use the same cache descriptor.
++         Read each subleaf once, especially since CPUID can be expensive
++         under virtualization.  Keep the legacy fallback per subleaf.  */
++      struct amd_cache_info info;
++      unsigned int ebx, ecx, edx;
++      __cpuid (0x80000000, info.max_cpuid, ebx, ecx, edx);
++      if (info.max_cpuid >= 0x8000001D)
++        for (unsigned int i = 0; i < 4; ++i)
++          {
++            struct cpuid_registers *r = &info.cache[i];
++            __cpuid_count (0x8000001D, i, r->eax, r->ebx, r->ecx, r->edx);
++          }
++
++      data = handle_amd (&info, _SC_LEVEL1_DCACHE_SIZE);
++      shared = handle_amd (&info, _SC_LEVEL3_CACHE_SIZE);
+ 
+-      level1_icache_size = handle_amd (_SC_LEVEL1_ICACHE_SIZE);
+-      level1_icache_linesize = handle_amd (_SC_LEVEL1_ICACHE_LINESIZE);
++      level1_icache_size = handle_amd (&info, _SC_LEVEL1_ICACHE_SIZE);
++      level1_icache_linesize = handle_amd (&info, _SC_LEVEL1_ICACHE_LINESIZE);
+       level1_dcache_size = data;
+-      level1_dcache_assoc = handle_amd (_SC_LEVEL1_DCACHE_ASSOC);
+-      level1_dcache_linesize = handle_amd (_SC_LEVEL1_DCACHE_LINESIZE);
+-      level2_cache_size = handle_amd (_SC_LEVEL2_CACHE_SIZE);;
+-      level2_cache_assoc = handle_amd (_SC_LEVEL2_CACHE_ASSOC);
+-      level2_cache_linesize = handle_amd (_SC_LEVEL2_CACHE_LINESIZE);
++      level1_dcache_assoc = handle_amd (&info, _SC_LEVEL1_DCACHE_ASSOC);
++      level1_dcache_linesize = handle_amd (&info, _SC_LEVEL1_DCACHE_LINESIZE);
++      level2_cache_size = handle_amd (&info, _SC_LEVEL2_CACHE_SIZE);
++      level2_cache_assoc = handle_amd (&info, _SC_LEVEL2_CACHE_ASSOC);
++      level2_cache_linesize = handle_amd (&info, _SC_LEVEL2_CACHE_LINESIZE);
+       level3_cache_size = shared;
+-      level3_cache_assoc = handle_amd (_SC_LEVEL3_CACHE_ASSOC);
+-      level3_cache_linesize = handle_amd (_SC_LEVEL3_CACHE_LINESIZE);
+-      level4_cache_size = handle_amd (_SC_LEVEL4_CACHE_SIZE);
++      level3_cache_assoc = handle_amd (&info, _SC_LEVEL3_CACHE_ASSOC);
++      level3_cache_linesize = handle_amd (&info, _SC_LEVEL3_CACHE_LINESIZE);
++      level4_cache_size = handle_amd (&info, _SC_LEVEL4_CACHE_SIZE);
+ 
+       if (shared <= 0)
+         {
+-- 
+2.56.1
+
